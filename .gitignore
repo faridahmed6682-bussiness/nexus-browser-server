@@ -1,5 +1,6 @@
 # Local secrets and runtime state — never commit.
 .env
+data/
 github-installations.json
 github-installations.json.tmp
 search-quota.json

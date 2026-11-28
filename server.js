@@ -42,7 +42,8 @@ const { JobQueue, TOO_MANY_JOBS_BN_EN } = require('./lib/jobQueue');
 const { ContextPool } = require('./lib/contexts');
 const { LiveSessionManager } = require('./lib/liveSessions');
 const { applyCookies, harvestCookies } = require('./lib/sessions');
-const { applyStealth, DESKTOP_USER_AGENT, VIEWPORT, LOCALE, TIMEZONE_ID } = require('./lib/stealth');
+const { applyStealth, VIEWPORT, LOCALE, TIMEZONE_ID, buildDesktopUserAgent } = require('./lib/stealth');
+const googleCookies = require('./lib/googleCookies');
 const { takeSmallScreenshot } = require('./lib/screenshot');
 const { captureDownload } = require('./lib/downloads');
 const { fillForm } = require('./lib/formfill');
@@ -93,16 +94,30 @@ app.use((req, res, next) => {
 // ---------------------------------------------------------------------------
 let browser = null;
 let browserLaunching = null;
+// Real Chromium version ("131.0.6778.33") from the launched browser —
+// the context user agent is built from it so the UA version always
+// matches the engine (a version mismatch is itself a bot signal).
+let chromeVersion = '';
 
 async function getBrowser() {
   if (browser) return browser;
   if (!browserLaunching) {
     browserLaunching = chromium.launch({
       headless: true,
-      args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-extensions'],
+      args: [
+        '--no-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--disable-extensions',
+        // Blink-level automation flag OFF: without this, Chromium sets
+        // navigator.webdriver=true at the engine level (the init
+        // script in lib/stealth.js also hides it — defence in depth).
+        '--disable-blink-features=AutomationControlled',
+      ],
     }).then((b) => {
       browser = b;
       browserLaunching = null;
+      try { chromeVersion = b.version() || ''; } catch (_) { /* ignore */ }
       b.on('disconnected', () => {
         browser = null;
         pool = null;
@@ -203,9 +218,11 @@ async function getPool() {
     // Stealth desktop fingerprint at context level, so pooled contexts
     // carry the same UA/locale/timezone as one-off contexts (see
     // lib/stealth.js). applyStealth(page) still covers viewport +
-    // init script on every page.
+    // init script on every page. The UA version is built from the
+    // real launched Chromium (browser.version()) so it can never
+    // disagree with the engine.
     newContextOptions: {
-      userAgent: DESKTOP_USER_AGENT,
+      userAgent: buildDesktopUserAgent(chromeVersion),
       locale: LOCALE,
       timezoneId: TIMEZONE_ID,
       viewport: { ...VIEWPORT },
@@ -221,7 +238,13 @@ async function getPool() {
 // manager's dependencies; isHttpUrl is a hoisted function declaration
 // below, so passing it here is safe.
 // ---------------------------------------------------------------------------
-const live = new LiveSessionManager({ getPool, applyStealth, isHttpUrl });
+const live = new LiveSessionManager({
+  getPool,
+  applyStealth,
+  applyCookies,
+  getStoredCookies: () => googleCookies.getAll(),
+  isHttpUrl,
+});
 
 const JOB_TYPES = new Set(['browse', 'read', 'screenshot', 'fill', 'download', 'aistudio-build']);
 const INVALID_URL_BN_EN = 'সঠিক URL দিন — http:// বা https:// দিয়ে শুরু হতে হবে · Invalid URL — must start with http:// or https://';
@@ -628,7 +651,7 @@ app.get('/', (req, res) => {
   res.json({
     ok: true,
     service: 'nexus-browser-worker',
-    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/frame', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
+    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/frame', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
   });
 });
 
@@ -957,7 +980,7 @@ app.post('/api/fill', requireAuth, async (req, res) => {
 // ---------------------------------------------------------------------------
 // Live browser sessions — persistent tab for the site's live browser view.
 // See lib/liveSessions.js for the session model. Contract:
-//   POST /api/live/start {url?} -> {ok, sessionId, width, height}
+//   POST /api/live/start {url?, cookies?} -> {ok, sessionId, width, height}
 //   GET  /api/live            -> {ok, sessions: [status...]}
 //   GET  /api/live/:id        -> session status
 //   GET  /api/live/:id/frame  -> one-shot JPEG (binary, fallback)
@@ -967,6 +990,11 @@ app.post('/api/fill', requireAuth, async (req, res) => {
 //                              'screenshot'|'evaluate', ...}
 //   POST /api/live/:id/pause  {paused: true|false}
 //   POST /api/live/:id/close  -> closes the session
+//   POST /api/live/google-cookies {cookies:[...]} or {cookiesText:"..."} -> import Google sign-in cookies (docs/GOOGLE_SIGNIN.md)
+//   GET  /api/live/google-cookies -> {ok, stored, domains} (counts only, never values)
+//   DELETE /api/live/google-cookies -> clears the server store
+//   POST /api/live/:id/cookies {cookies:[...]} -> inject into a live session
+//   GET  /api/live/:id/cookies -> harvest the session's cookies
 //   WS   /api/live/:id/stream?key=<BROWSER_WORKER_KEY>
 //        -> {"type":"hello",...} then {"type":"frame","data":"<base64 jpeg>"}
 //        (browsers cannot set a header on a WebSocket handshake, so the
@@ -993,12 +1021,55 @@ app.post('/api/live/start', requireAuth, async (req, res) => {
   if (url !== undefined && typeof url !== 'string') {
     return res.status(400).json({ ok: false, error: 'url must be a string' });
   }
+  const cookies = (req.body || {}).cookies;
+  if (cookies !== undefined && !Array.isArray(cookies)) {
+    return res.status(400).json({ ok: false, error: 'cookies must be an array' });
+  }
   try {
-    const session = await live.create(url);
+    const session = await live.create(url, { cookies });
     res.json({ ok: true, sessionId: session.id, width: session.width, height: session.height });
   } catch (err) {
     res.status(err.status || 500).json({ ok: false, error: String((err && err.message) || err) });
   }
+});
+
+// -- Google sign-in cookies for live sessions ------------------------------
+// Google refuses sign-in from the worker's headless Chromium
+// ("Couldn't sign you in — This browser or app may not be secure").
+// Importing the user's own signed-in Google cookies (exported from
+// his own Chrome) is the reliable path: the live session is already
+// signed in, so no password is ever typed. See docs/GOOGLE_SIGNIN.md.
+// Cookie VALUES are never logged and never returned by the status
+// endpoints below — only counts and domain names. Passwords are
+// never accepted here.
+//   POST   /api/live/google-cookies {cookies:[...]} or {cookiesText:"..."} (Netscape cookies.txt)
+//   GET    /api/live/google-cookies -> {ok, stored, domains}
+//   DELETE /api/live/google-cookies -> clears the server store
+//   POST   /api/live/:id/cookies {cookies:[...]} -> inject into a live session
+//   GET    /api/live/:id/cookies -> harvest the session's current cookies
+//        (authenticated app channel, same as /api/job responses — the
+//        phone refreshes its encrypted stored copy from this).
+app.post('/api/live/google-cookies', requireAuth, async (req, res) => {
+  const body = req.body || {};
+  let cookies = [];
+  if (Array.isArray(body.cookies)) {
+    cookies = body.cookies;
+  } else if (typeof body.cookiesText === 'string') {
+    cookies = googleCookies.parseNetscapeCookies(body.cookiesText);
+  } else {
+    return res.status(400).json({ ok: false, error: 'cookies (array) or cookiesText (Netscape cookies.txt) is required' });
+  }
+  const kept = googleCookies.set(cookies);
+  res.json({ ok: true, stored: kept.length, domains: googleCookies.domains() });
+});
+
+app.get('/api/live/google-cookies', requireAuth, (req, res) => {
+  res.json({ ok: true, stored: googleCookies.count(), domains: googleCookies.domains() });
+});
+
+app.delete('/api/live/google-cookies', requireAuth, (req, res) => {
+  googleCookies.clear();
+  res.json({ ok: true, cleared: true, stored: 0 });
 });
 
 app.get('/api/live', requireAuth, (req, res) => {
@@ -1054,6 +1125,34 @@ app.post('/api/live/:id/pause', requireAuth, (req, res) => {
   session.paused = paused;
   session.touch();
   res.json({ ok: true, sessionId: session.id, paused: session.paused });
+});
+
+app.post('/api/live/:id/cookies', requireAuth, async (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  const cookies = (req.body || {}).cookies;
+  if (!Array.isArray(cookies)) {
+    return res.status(400).json({ ok: false, error: 'cookies must be an array' });
+  }
+  try {
+    const result = await live.addCookies(req.params.id, cookies);
+    if (!result) return res.status(404).json({ ok: false, error: LIVE_NOT_FOUND });
+    res.json({ ok: true, sessionId: session.id, applied: result.applied, skipped: result.skipped });
+  } catch (err) {
+    res.status(err.status || 500).json({ ok: false, error: String((err && err.message) || err) });
+  }
+});
+
+app.get('/api/live/:id/cookies', requireAuth, async (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  try {
+    const cookies = await live.harvestCookies(req.params.id);
+    if (!cookies) return res.status(404).json({ ok: false, error: LIVE_NOT_FOUND });
+    res.json({ ok: true, sessionId: session.id, cookies });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: String((err && err.message) || err) });
+  }
 });
 
 app.post('/api/live/:id/close', requireAuth, async (req, res) => {
