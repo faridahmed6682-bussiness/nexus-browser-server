@@ -36,9 +36,11 @@ const express = require('express');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { WebSocketServer } = require('ws');
 const { chromium } = require('playwright');
 const { JobQueue, TOO_MANY_JOBS_BN_EN } = require('./lib/jobQueue');
 const { ContextPool } = require('./lib/contexts');
+const { LiveSessionManager } = require('./lib/liveSessions');
 const { applyCookies, harvestCookies } = require('./lib/sessions');
 const { applyStealth, DESKTOP_USER_AGENT, VIEWPORT, LOCALE, TIMEZONE_ID } = require('./lib/stealth');
 const { takeSmallScreenshot } = require('./lib/screenshot');
@@ -46,7 +48,6 @@ const { captureDownload } = require('./lib/downloads');
 const { fillForm } = require('./lib/formfill');
 const { sendPush, maskToken } = require('./lib/push');
 const { runAiStudioBuild, isAgentLlmConfigured, agentLlmStatus } = require('./lib/aistudio-agent');
-const { runBrowserLoop, confirmBrowserLoop, getPausedConfirmation } = require('./lib/browser-agent');
 const { searchWeb, searchStatus } = require('./lib/search');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -102,7 +103,13 @@ async function getBrowser() {
     }).then((b) => {
       browser = b;
       browserLaunching = null;
-      b.on('disconnected', () => { browser = null; pool = null; });
+      b.on('disconnected', () => {
+        browser = null;
+        pool = null;
+        // Live sessions held contexts from the dead browser — drop them
+        // so later calls get a clean 404 instead of a dead page.
+        if (typeof live !== 'undefined' && live) live.closeAll().catch(() => {});
+      });
       return b;
     }).catch((err) => {
       browserLaunching = null;
@@ -116,6 +123,7 @@ async function closeBrowser() {
   const b = browser;
   browser = null;
   pool = null;
+  if (typeof live !== 'undefined' && live) await live.closeAll().catch(() => {});
   if (b) await b.close().catch(() => {});
 }
 
@@ -206,6 +214,15 @@ async function getPool() {
   return pool;
 }
 
+// ---------------------------------------------------------------------------
+// Live browser sessions (Muse-like live tab, lib/liveSessions.js).
+// One session = one pooled context + one page, held open across calls.
+// Created lazily here because getPool/isHttpUrl/applyStealth are the
+// manager's dependencies; isHttpUrl is a hoisted function declaration
+// below, so passing it here is safe.
+// ---------------------------------------------------------------------------
+const live = new LiveSessionManager({ getPool, applyStealth, isHttpUrl });
+
 const JOB_TYPES = new Set(['browse', 'read', 'screenshot', 'fill', 'download', 'aistudio-build']);
 const INVALID_URL_BN_EN = 'সঠিক URL দিন — http:// বা https:// দিয়ে শুরু হতে হবে · Invalid URL — must start with http:// or https://';
 const INVALID_JOB_TYPE_BN_EN = 'অজানা কাজের ধরন — browse, read, screenshot, fill বা download হতে হবে · Unknown job type — must be browse, read, screenshot, fill, or download';
@@ -215,9 +232,6 @@ const CAPTCHA_PAUSE_BN_EN = 'ক্যাপচা যাচাই দরকা�
 const SYNC_TIMEOUT_BN_EN = 'সময় শেষ — ৬০ সেকেন্ড পেরিয়ে গেছে · Timed out after 60 seconds';
 const INVALID_FIELDS_BN_EN = 'fields একটি অ্যারে হতে হবে · fields must be an array';
 const INVALID_PROMPT_BN_EN = 'প্রম্পট দরকার — খালি নয়, সর্বোচ্চ ৮০০০ অক্ষর · prompt is required — non-empty string, max 8000 characters';
-const INVALID_TASK_BN_EN = 'কাজের নির্দেশনা দরকার — খালি নয়, সর্বোচ্চ ৪০০০ অক্ষর · task is required — non-empty string, max 4000 characters';
-const BROWSE_NOT_PAUSED_BN_EN = 'এই ব্রাউজিং কাজটি নিশ্চিতকরণের অপেক্ষায় নেই · This browse job is not waiting for confirmation';
-const INVALID_CONFIRMED_BN_EN = 'confirmed true বা false হতে হবে · confirmed must be true or false';
 const INVALID_COOKIES_BN_EN = 'cookies একটি অ্যারে হতে হবে · cookies must be an array';
 const INVALID_MAX_MINUTES_BN_EN = 'maxMinutes একটি সংখ্যা হতে হবে · maxMinutes must be a number';
 const INVALID_FCM_TOKEN_BN_EN = 'fcmToken একটি স্ট্রিং হতে হবে · fcmToken must be a string';
@@ -614,7 +628,7 @@ app.get('/', (req, res) => {
   res.json({
     ok: true,
     service: 'nexus-browser-worker',
-    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/agent/browse', 'POST /api/agent/browse/:id/confirm', 'POST /api/screenshot', 'POST /api/fill', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
+    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/frame', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
   });
 });
 
@@ -624,6 +638,7 @@ app.get('/health', (req, res) => {
     status: 'up',
     browser: browser ? 'ready' : 'idle',
     queuedTasks: queueLength,
+    liveSessions: live.count(),
     uptimeSec: Math.floor(process.uptime()),
   });
 });
@@ -837,101 +852,6 @@ function createAgentBuild(req, res) {
 
 app.post('/api/agent/build', requireAuth, createAgentBuild);
 
-// ---------------------------------------------------------------------------
-// Browser-interaction loop agent (server-side, lib/browser-agent.js).
-// POST /api/agent/browse creates a long 'browser-loop' job that drives a
-// general web task end-to-end: observe the page as an accessibility-tree
-// snapshot -> ask the dedicated LLM for ONE action from a fixed
-// vocabulary -> act -> fresh snapshot -> repeat (max 30 steps — a Nexus
-// choice; Meta publishes no step cap). Same dedicated LLM keys as the
-// build agent (BROWSER_AGENT_GEMINI_KEY, BROWSER_AGENT_OPENROUTER_KEY),
-// never the chat agents' keys and never Groq. Same job pattern as
-// /api/agent/build: no 503 when the key is unconfigured — the job
-// finishes fast with status 'not-configured'.
-// Guardrails (lib/guardrails.js) stop the run before a consequential
-// step: bot check / injection -> 'blocked'; checkout -> 'needs-approval';
-// OTP -> 'needs-user'. A high-risk form submit pauses the run with
-// status 'needs-confirmation' (filled values shown for review) until
-// the app answers POST /api/agent/browse/:id/confirm.
-// ---------------------------------------------------------------------------
-const AGENT_BROWSE_MAX_TASK_CHARS = 4000;
-
-function createAgentBrowse(req, res) {
-  const body = req.body || {};
-  const { task, url, cookies, maxMinutes, fcmToken } = body;
-  if (typeof task !== 'string' || !task.trim() || task.length > AGENT_BROWSE_MAX_TASK_CHARS) {
-    return res.status(400).json({ error: INVALID_TASK_BN_EN });
-  }
-  // url is optional: when absent, the loop starts on about:blank and the
-  // agent navigates — to a URL named in the task, or one it chooses.
-  if (url !== undefined && !isHttpUrl(url)) {
-    return res.status(400).json({ error: INVALID_URL_BN_EN });
-  }
-  if (cookies !== undefined && !Array.isArray(cookies)) {
-    return res.status(400).json({ error: INVALID_COOKIES_BN_EN });
-  }
-  if (maxMinutes !== undefined && (typeof maxMinutes !== 'number' || Number.isNaN(maxMinutes))) {
-    return res.status(400).json({ error: INVALID_MAX_MINUTES_BN_EN });
-  }
-  if (fcmToken !== undefined && typeof fcmToken !== 'string') {
-    return res.status(400).json({ error: INVALID_FCM_TOKEN_BN_EN });
-  }
-  const minutes = maxMinutes === undefined
-    ? 10
-    : Math.max(1, Math.min(20, Math.floor(maxMinutes)));
-  const jobId = jobs.createJob('browser-loop', {
-    type: 'browser-loop',
-    task,
-    url,
-    cookies,
-    maxMinutes: minutes,
-    fcmToken: typeof fcmToken === 'string' ? fcmToken : undefined,
-    // Per-job timeout: the browse window plus 2 minutes of agent overhead.
-    timeoutMs: minutes * 60 * 1000 + 120000,
-  });
-  if (!jobId) {
-    return res.status(429).json({ error: TOO_MANY_JOBS_BN_EN });
-  }
-  const job = jobs.getJob(jobId);
-  // Fire and forget: the app polls GET /api/job/:id for the result.
-  jobs.runJob(job, (j, update) => runBrowserLoop(j, update, {
-    getPool,
-    applyCookies,
-    harvestCookies,
-    applyStealth,
-    takeSmallScreenshot,
-    isChallengePage,
-  })).catch(() => {});
-  return res.status(202).json({ jobId });
-}
-
-app.post('/api/agent/browse', requireAuth, createAgentBrowse);
-
-// Confirm (or decline) a paused high-risk form submit. The loop holds
-// the browser while it waits, so this only answers runs that are
-// actually paused in lib/browser-agent.js's in-memory map: an unknown
-// id, or an id that is not paused, is 404. confirmed=true resumes the
-// run to the submit; false cancels it. The final outcome is visible by
-// polling GET /api/job/:id afterwards.
-function confirmAgentBrowse(req, res) {
-  const job = jobs.getJob(req.params.id);
-  if (!job) return res.status(404).json({ error: JOB_NOT_FOUND_BN_EN });
-  if (!getPausedConfirmation(req.params.id)) {
-    return res.status(404).json({ error: BROWSE_NOT_PAUSED_BN_EN });
-  }
-  const confirmed = (req.body || {}).confirmed;
-  if (typeof confirmed !== 'boolean') {
-    return res.status(400).json({ error: INVALID_CONFIRMED_BN_EN });
-  }
-  // The pause may have resolved (timeout / cancel) between the check
-  // above and this call — then the run is no longer paused.
-  const resumed = confirmBrowserLoop(req.params.id, confirmed);
-  if (!resumed) return res.status(404).json({ error: BROWSE_NOT_PAUSED_BN_EN });
-  return res.json({ ok: true, status: confirmed ? 'resumed' : 'cancelled' });
-}
-
-app.post('/api/agent/browse/:id/confirm', requireAuth, confirmAgentBrowse);
-
 // STOP: cancel a running/queued/paused job. The agent checks
 // job._cancelled between steps and stops; runJob() keeps the 'cancelled'
 // status instead of marking the job done/failed. No push on cancel.
@@ -1032,6 +952,114 @@ app.post('/api/fill', requireAuth, async (req, res) => {
     }
     res.status(500).json({ error: String((err && err.message) || err) });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Live browser sessions — persistent tab for the site's live browser view.
+// See lib/liveSessions.js for the session model. Contract:
+//   POST /api/live/start {url?} -> {ok, sessionId, width, height}
+//   GET  /api/live            -> {ok, sessions: [status...]}
+//   GET  /api/live/:id        -> session status
+//   GET  /api/live/:id/frame  -> one-shot JPEG (binary, fallback)
+//   POST /api/live/:id/input  {type:'mouse'|'key', x, y, button,
+//                              clickCount, key, kind, deltaX, deltaY}
+//   POST /api/live/:id/action {action:'goto'|'click'|'type'|'press'|
+//                              'screenshot'|'evaluate', ...}
+//   POST /api/live/:id/pause  {paused: true|false}
+//   POST /api/live/:id/close  -> closes the session
+//   WS   /api/live/:id/stream?key=<BROWSER_WORKER_KEY>
+//        -> {"type":"hello",...} then {"type":"frame","data":"<base64 jpeg>"}
+//        (browsers cannot set a header on a WebSocket handshake, so the
+//        same key travels as the `key` query param here — same value,
+//        same check, never logged).
+// Pause semantics: while paused, /action is rejected (409) so agent
+// steps and user input never race; /input is always allowed — that is
+// the user's takeover path. The site sets paused on Take over and
+// clears it on Give back.
+// ---------------------------------------------------------------------------
+const LIVE_NOT_FOUND = 'live session not found';
+
+function getLiveSession(req, res) {
+  const session = live.get(req.params.id);
+  if (!session) {
+    res.status(404).json({ ok: false, error: LIVE_NOT_FOUND });
+    return null;
+  }
+  return session;
+}
+
+app.post('/api/live/start', requireAuth, async (req, res) => {
+  const url = (req.body || {}).url;
+  if (url !== undefined && typeof url !== 'string') {
+    return res.status(400).json({ ok: false, error: 'url must be a string' });
+  }
+  try {
+    const session = await live.create(url);
+    res.json({ ok: true, sessionId: session.id, width: session.width, height: session.height });
+  } catch (err) {
+    res.status(err.status || 500).json({ ok: false, error: String((err && err.message) || err) });
+  }
+});
+
+app.get('/api/live', requireAuth, (req, res) => {
+  res.json({ ok: true, sessions: live.list() });
+});
+
+app.get('/api/live/:id', requireAuth, (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  res.json(session.status());
+});
+
+app.get('/api/live/:id/frame', requireAuth, async (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  try {
+    const buf = await session.frame();
+    res.set('Content-Type', 'image/jpeg');
+    res.set('Cache-Control', 'no-store');
+    res.send(buf);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: String((err && err.message) || err) });
+  }
+});
+
+app.post('/api/live/:id/input', requireAuth, async (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  try {
+    res.json(await session.input(req.body || {}));
+  } catch (err) {
+    res.status(err.status || 500).json({ ok: false, error: String((err && err.message) || err) });
+  }
+});
+
+app.post('/api/live/:id/action', requireAuth, async (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  try {
+    res.json(await session.action(req.body || {}));
+  } catch (err) {
+    res.status(err.status || 500).json({ ok: false, error: String((err && err.message) || err) });
+  }
+});
+
+app.post('/api/live/:id/pause', requireAuth, (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  const paused = (req.body || {}).paused;
+  if (typeof paused !== 'boolean') {
+    return res.status(400).json({ ok: false, error: 'paused (boolean) is required' });
+  }
+  session.paused = paused;
+  session.touch();
+  res.json({ ok: true, sessionId: session.id, paused: session.paused });
+});
+
+app.post('/api/live/:id/close', requireAuth, async (req, res) => {
+  const closed = await live.close(req.params.id);
+  if (!closed) return res.status(404).json({ ok: false, error: LIVE_NOT_FOUND });
+  res.json({ ok: true, sessionId: req.params.id, closed: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -1165,6 +1193,61 @@ const server = app.listen(PORT, () => {
   // returns NO key, so this log is safe.
   console.log('[search] web search:', JSON.stringify(searchStatus()));
   if (!API_KEY) console.warn('WARNING: BROWSER_WORKER_KEY is not set — /api/* will return 503 until it is set.');
+});
+
+// ---------------------------------------------------------------------------
+// Live screencast WebSocket: GET /api/live/:id/stream?key=<BROWSER_WORKER_KEY>
+// Browsers cannot set a header on a WebSocket handshake, so the same
+// x-api-key value travels as the `key` query param here (same check,
+// never logged). Upgrade requests to any other path are rejected.
+// Frames arrive as {"type":"frame","data":"<base64 jpeg>","ts":...}
+// after an initial {"type":"hello", sessionId, width, height, paused}.
+// A client {"type":"ping"} is answered with {"type":"pong"}.
+// ---------------------------------------------------------------------------
+const wss = new WebSocketServer({ noServer: true });
+
+function rejectUpgrade(socket, status, message) {
+  try {
+    socket.write('HTTP/1.1 ' + status + ' ' + message + '\r\nConnection: close\r\n\r\n');
+  } catch (_) { /* ignore */ }
+  socket.destroy();
+}
+
+server.on('upgrade', (req, socket, head) => {
+  let sessionId;
+  let key = '';
+  try {
+    const u = new URL(req.url || '', 'http://localhost');
+    const m = u.pathname.match(/^\/api\/live\/([^/]+)\/stream$/);
+    if (!m) return rejectUpgrade(socket, 404, 'Not Found');
+    sessionId = decodeURIComponent(m[1]);
+    key = u.searchParams.get('key') || '';
+  } catch (_) {
+    return rejectUpgrade(socket, 400, 'Bad Request');
+  }
+  if (!API_KEY) return rejectUpgrade(socket, 503, 'Service Unavailable');
+  // Same key as the x-api-key header, compared timing-safely.
+  const a = Buffer.from(key);
+  const b = Buffer.from(API_KEY);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return rejectUpgrade(socket, 401, 'Unauthorized');
+  }
+  const session = live.get(sessionId);
+  if (!session) return rejectUpgrade(socket, 404, 'Not Found');
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    session.addSubscriber(ws).catch(() => {});
+    const detach = () => { session.removeSubscriber(ws).catch(() => {}); };
+    ws.on('close', detach);
+    ws.on('error', detach);
+    ws.on('message', (data) => {
+      try {
+        const msg = JSON.parse(String(data));
+        if (msg && msg.type === 'ping' && ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+        }
+      } catch (_) { /* non-JSON frames are ignored */ }
+    });
+  });
 });
 
 async function shutdown(signal) {
