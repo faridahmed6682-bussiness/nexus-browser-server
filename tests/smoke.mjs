@@ -49,6 +49,9 @@ import path from 'node:path';
 // keys) and never launches a real agent run.
 import { createQuotaTracker, parseDuckDuckGoHtml, isDuckDuckGoBlockPage, parseJinaSearchResponse, searchWeb, CSE_DAILY_LIMIT } from '../lib/search.js';
 import { fetchRead, parseJinaEnvelope } from '../lib/jina.js';
+// Cases 65-67 are the mini bash-tool agent cases (lib/mini-agent.js).
+// Case 67 assumes the same no-BROWSER_AGENT_*-keys start as cases
+// 17-18 (the mini job ends 'not-configured' fast and no bash runs).
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const API_KEY = process.env.TEST_API_KEY || '';
@@ -1827,6 +1830,57 @@ async function main() {
   } catch (err) {
     report('64. POST /api/opencode/run, no provider keys -> 503 not installed / not configured', false, err.message);
   }
+
+  // (65) POST /api/agent/mini without key -> 401
+  try {
+    const r = await request({
+      method: 'POST', path: '/api/agent/mini',
+      body: { task: 'write hello.txt' },
+    });
+    assert.equal(r.status, 401, `POST /api/agent/mini without key -> ${r.status}: ${r.raw}`);
+    report('65. Mini job without key -> 401', true);
+  } catch (err) {
+    report('65. Mini job without key -> 401', false, err.message);
+  }
+
+  // (66) POST /api/agent/mini with an empty task -> 400
+  try {
+    const r = await request({
+      method: 'POST', path: '/api/agent/mini',
+      headers: auth,
+      body: { task: '   ' },
+    });
+    assert.equal(r.status, 400, `POST /api/agent/mini empty task -> ${r.status}: ${r.raw}`);
+    report('66. Mini job, empty task -> 400', true);
+  } catch (err) {
+    report('66. Mini job, empty task -> 400', false, err.message);
+  }
+
+  // (67) POST /api/agent/mini with a valid task, NO agent keys ->
+  // 202, then done with result 'not-configured' (no model call, no
+  // bash executed). Requires the server to have been started without
+  // BROWSER_AGENT_* keys (see header comment).
+  try {
+    const r = await request({
+      method: 'POST', path: '/api/agent/mini',
+      headers: auth,
+      body: { task: 'write hello.txt with the text hi' },
+    });
+    assert.equal(r.status, 202, `POST /api/agent/mini -> ${r.status}: ${r.raw}`);
+    assert.ok(r.body && typeof r.body.jobId === 'string' && r.body.jobId.length > 0,
+      `expected {jobId} in response, got: ${r.raw}`);
+    const done = await waitForTerminal(r.body.jobId, 30_000);
+    assert.equal(done.body.status, 'done', `mini job status must be 'done', got: ${done.raw}`);
+    assert.ok(done.body.result && done.body.result.status === 'not-configured',
+      `result.status must be 'not-configured', got: ${done.raw}`);
+    const errText = (done.body.result && done.body.result.error) || '';
+    assert.ok(/not configured/i.test(errText),
+      `result.error must mention the agent LLM is not configured, got: ${errText}`);
+    assert.ok(errText.includes('BROWSER_AGENT_GEMINI_KEY'),
+      `result.error must name BROWSER_AGENT_GEMINI_KEY, got: ${errText}`);
+    report('67. Mini job, no agent keys -> done / not-configured (no bash executed)', true, errText.slice(0, 80));
+  } catch (err) {
+    report('67. Mini job, no agent keys -> done / not-configured (no bash executed)', false, err.message);  }
 }
 
 try {
