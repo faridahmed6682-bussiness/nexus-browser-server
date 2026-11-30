@@ -37,7 +37,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { WebSocketServer } = require('ws');
-const { chromium } = require('playwright');
+const { chromium } = require('./lib/stealthBrowser'); // playwright-extra + stealth plugin (lib/stealthBrowser.js); plain 'playwright' no longer launched anywhere
 const { JobQueue, TOO_MANY_JOBS_BN_EN } = require('./lib/jobQueue');
 const { ContextPool } = require('./lib/contexts');
 const { LiveSessionManager } = require('./lib/liveSessions');
@@ -102,6 +102,10 @@ let chromeVersion = '';
 async function getBrowser() {
   if (browser) return browser;
   if (!browserLaunching) {
+    // chromium here is the stealth-patched playwright-extra build
+    // (lib/stealthBrowser.js) — the plugin's evasions apply to every
+    // context created from this browser, on top of the launch args
+    // and the per-page lib/stealth.js init script.
     browserLaunching = chromium.launch({
       headless: true,
       args: [
