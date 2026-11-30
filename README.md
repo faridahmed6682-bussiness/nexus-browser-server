@@ -71,14 +71,21 @@ Fetch a URL and return its readable text — the simple case:
 {"url": "https://example.com/article"}
 ```
 ```json
-{"ok": true, "url": "https://example.com/article", "title": "...", "text": "...", "truncated": false}
+{"ok": true, "url": "https://example.com/article", "title": "...", "text": "...", "truncated": false, "provider": "jina"}
 ```
+
+Jina Reader answers first: the URL is fetched as Markdown from
+`https://r.jina.ai/<url>` with a plain HTTP request — no browser, no key
+(free tier: 20 requests/min, 1M characters/month). If Jina fails or returns
+empty, the worker falls back to the Playwright browser path and
+`provider` is `"browser"` instead. Either way the text is capped at
+20 000 chars, exactly as before. Code: `lib/jina.js`.
 
 Errors are always `{ok:false, error:"..."}` (401 bad key, 429 queue full,
 400 bad request, 500/503 failure).
 
 ### `POST /api/search` (auth)
-Search the web — an 11-leg chain of free, no-card providers, tried in
+Search the web — a 12-leg chain of free, no-card providers, tried in
 this fixed order; the first leg returning non-empty results wins. Body:
 
 ```json
@@ -97,35 +104,37 @@ answer falls through to the next leg):
 1. **Tavily** (`TAVILY_API_KEY`) — free-tier key, email signup, no card.
 2. **Exa** (`EXA_API_KEY`) — free-tier key, email signup, no card.
 3. **Firecrawl** (`FIRECRAWL_API_KEY`) — free-tier key, email signup, no card.
-4. **Marginalia** — no key, no setup (small-web index; results skew to
+4. **Jina Search** (`JINA_API_KEY`) — key-gated; skipped when unset (s.jina.ai
+   answers 401 without a key).
+5. **Marginalia** — no key, no setup (small-web index; results skew to
    small/independent sites). It uses Marginalia's shared `public`
    API key, so 429/503 rate limits under load are normal — the leg
    just falls through.
-5. **SearXNG** (`SEARXNG_URL`) — self-hosted instance URL; leg skipped
+6. **SearXNG** (`SEARXNG_URL`) — self-hosted instance URL; leg skipped
    when unset.
-6. **Mojeek** — no key, no setup (HTML scrape; may be blocked from
+7. **Mojeek** — no key, no setup (HTML scrape; may be blocked from
    datacenter IPs — it already returned 403 to a direct fetch from
    the build environment, and its robots.txt disallows `/search`, so
    treat this leg as best-effort; a block falls through like any
    other leg).
-7. **Bing RSS** — no key, no setup (RSS scrape; same blocking caveat —
+8. **Bing RSS** — no key, no setup (RSS scrape; same blocking caveat —
    the general-search `?format=rss` endpoint was not confirmed live
    from the build environment, so also best-effort).
-8. **Brave Search** (`BRAVE_SEARCH_API_KEY`) — free plan, monthly
+9. **Brave Search** (`BRAVE_SEARCH_API_KEY`) — free plan, monthly
    allowance; **dormant without a key, see below**.
-9. **Google Custom Search** (`GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_CX`) —
+10. **Google Custom Search** (`GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_CX`) —
    free plan, 100 queries/day; **dormant, see below**.
-10. **DuckDuckGo HTML** — no key, no setup (plain HTTP, no JS).
-11. **Wikipedia** — no key, no setup (last resort; encyclopaedia
+11. **DuckDuckGo HTML** — no key, no setup (plain HTTP, no JS).
+12. **Wikipedia** — no key, no setup (last resort; encyclopaedia
     summaries, not general web results).
 
-`provider` is one of `"tavily"`, `"exa"`, `"firecrawl"`,
+`provider` is one of `"tavily"`, `"exa"`, `"firecrawl"`, `"jina"`,
 `"marginalia"`, `"searxng"`, `"mojeek"`, `"bing"`, `"brave"`,
 `"google"`, `"duckduckgo"` or `"wikipedia"`; `quotaRemaining` is the
 CSE calls left today (`null` for every leg except Google — and `null`
 for Google too when CSE is not configured). A key-gated leg is
 **skipped, not attempted**, when its key/env var is unset. The keys
-are never logged or returned. On total failure (all eleven legs down
+are never logged or returned. On total failure (all twelve legs down
 or empty) the answer is 502 and the app falls back to opening the
 DuckDuckGo search URL in the browser worker, exactly as before.
 DuckDuckGo stays the browser homepage/default — this endpoint only
@@ -137,14 +146,19 @@ https://firecrawl.dev (dashboard → API keys) and set it as env var
 `TAVILY_API_KEY`, `EXA_API_KEY` or `FIRECRAWL_API_KEY`. Leave any of
 them empty and that leg is skipped.
 
-Setup — SearXNG (leg 5): set `SEARXNG_URL` to the base URL of a
+Setup — Jina Search (leg 4): create a free key at https://jina.ai (dashboard → API
+keys; new keys include free tokens, no card) and set it as env var `JINA_API_KEY`.
+Leave it empty and the leg is skipped. The same key optionally raises the
+`/api/read` Jina limit (500 req/min); the read path works without it.
+
+Setup — SearXNG (leg 6): set `SEARXNG_URL` to the base URL of a
 SearXNG instance (e.g. `https://searxng.example.com`); the plan is a
 self-hosted instance on Render free. The instance MUST have JSON
 output enabled (`search.formats` including `json` in `settings.yml` —
 off by default), or every call answers 403 and the leg falls through.
 Leave it empty and the leg is skipped. No key is involved.
 
-Setup — Brave (leg 8, dormant): create a key at
+Setup — Brave (leg 9, dormant): create a key at
 https://api-dashboard.search.brave.com and set it as env var
 `BRAVE_SEARCH_API_KEY`. NOTE: Brave's FAQ (brave.com/search/api/) says
 a credit card IS required at signup even for the free plan (anti-fraud,
@@ -152,7 +166,7 @@ not charged). The user has no card, so a real Brave key may be
 unobtainable — without it the Brave leg is simply skipped and the
 earlier free legs answer instead.
 
-Setup — Google CSE (leg 9, dormant): in Google Cloud, enable the
+Setup — Google CSE (leg 10, dormant): in Google Cloud, enable the
 Custom Search API, create an API key, then at
 programmablesearchengine.google.com create a search engine (search the
 entire web) and copy its Search engine ID (`cx`). Set them as env vars:
