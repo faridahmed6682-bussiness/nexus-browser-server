@@ -49,6 +49,7 @@ const { captureDownload } = require('./lib/downloads');
 const { fillForm } = require('./lib/formfill');
 const { sendPush, maskToken } = require('./lib/push');
 const { runAiStudioBuild, isAgentLlmConfigured, agentLlmStatus } = require('./lib/aistudio-agent');
+const { runMiniAgent } = require('./lib/mini-agent');
 const { searchWeb, searchStatus } = require('./lib/search');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -246,7 +247,7 @@ const live = new LiveSessionManager({
   isHttpUrl,
 });
 
-const JOB_TYPES = new Set(['browse', 'read', 'screenshot', 'fill', 'download', 'aistudio-build']);
+const JOB_TYPES = new Set(['browse', 'read', 'screenshot', 'fill', 'download', 'aistudio-build', 'mini-agent']);
 const INVALID_URL_BN_EN = 'সঠিক URL দিন — http:// বা https:// দিয়ে শুরু হতে হবে · Invalid URL — must start with http:// or https://';
 const INVALID_JOB_TYPE_BN_EN = 'অজানা কাজের ধরন — browse, read, screenshot, fill বা download হতে হবে · Unknown job type — must be browse, read, screenshot, fill, or download';
 const JOB_NOT_FOUND_BN_EN = 'কাজটি পাওয়া যায়নি · Job not found';
@@ -651,7 +652,7 @@ app.get('/', (req, res) => {
   res.json({
     ok: true,
     service: 'nexus-browser-worker',
-    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/frame', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
+    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/agent/mini', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/frame', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
   });
 });
 
@@ -874,6 +875,56 @@ function createAgentBuild(req, res) {
 }
 
 app.post('/api/agent/build', requireAuth, createAgentBuild);
+
+// ---------------------------------------------------------------------------
+// Mini bash-tool agent (server-side, lib/mini-agent.js) — a port of the
+// DESIGN of SWE-agent/mini-swe-agent: one tool (bash), linear history,
+// stateless per-action exec, COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT as the
+// completion signal, step / wall-time / format-error stop conditions.
+// POST /api/agent/mini creates a long 'mini-agent' job, same pattern as
+// /api/agent/build above: same dedicated LLM keys, same 202 + poll flow.
+// No 503 when the key is unconfigured: the job itself finishes fast
+// with status 'not-configured', so the app sees a clear job record.
+// ---------------------------------------------------------------------------
+const AGENT_MINI_MAX_TASK_CHARS = 8000;
+
+function createAgentMini(req, res) {
+  const body = req.body || {};
+  const { task, maxMinutes, maxSteps, fcmToken } = body;
+  if (typeof task !== 'string' || !task.trim() || task.length > AGENT_MINI_MAX_TASK_CHARS) {
+    return res.status(400).json({ error: INVALID_PROMPT_BN_EN });
+  }
+  if (maxMinutes !== undefined && (typeof maxMinutes !== 'number' || Number.isNaN(maxMinutes))) {
+    return res.status(400).json({ error: INVALID_MAX_MINUTES_BN_EN });
+  }
+  if (maxSteps !== undefined && (typeof maxSteps !== 'number' || Number.isNaN(maxSteps) || maxSteps < 1)) {
+    return res.status(400).json({ error: 'maxSteps একটি সংখ্যা হতে হবে (১ বা তার বেশি) · maxSteps must be a number (1 or more)' });
+  }
+  if (fcmToken !== undefined && typeof fcmToken !== 'string') {
+    return res.status(400).json({ error: INVALID_FCM_TOKEN_BN_EN });
+  }
+  const minutes = maxMinutes === undefined
+    ? 10
+    : Math.max(1, Math.min(20, Math.floor(maxMinutes)));
+  const jobId = jobs.createJob('mini-agent', {
+    type: 'mini-agent',
+    task,
+    maxMinutes: minutes,
+    maxSteps: maxSteps === undefined ? 20 : Math.max(1, Math.min(50, Math.floor(maxSteps))),
+    fcmToken: typeof fcmToken === 'string' ? fcmToken : undefined,
+    // Per-job timeout: the agent window plus 2 minutes of overhead.
+    timeoutMs: minutes * 60 * 1000 + 120000,
+  });
+  if (!jobId) {
+    return res.status(429).json({ error: TOO_MANY_JOBS_BN_EN });
+  }
+  const job = jobs.getJob(jobId);
+  // Fire and forget: the app polls GET /api/job/:id for the result.
+  jobs.runJob(job, (j, update) => runMiniAgent(j, update)).catch(() => {});
+  return res.status(202).json({ jobId });
+}
+
+app.post('/api/agent/mini', requireAuth, createAgentMini);
 
 // STOP: cancel a running/queued/paused job. The agent checks
 // job._cancelled between steps and stops; runJob() keeps the 'cancelled'
