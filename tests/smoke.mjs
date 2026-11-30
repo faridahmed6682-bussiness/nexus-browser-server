@@ -33,6 +33,13 @@ import path from 'node:path';
 // modules (lib/browser-agent.js + lib/guardrails.js +
 // lib/browser-loop.js) and asserts the interfaces the loop engine
 // calls — it needs no network and no keys.
+// Cases 56-60 are the Moli leg (lib/moli.js): case 56 is in-process
+// unit tests with stub binaries (plus a real-binary fetch when the
+// MOLI_BIN env var is set for the run); cases 57-60 are live HTTP
+// checks of /health's moli field, /api/moli/fetch, and /api/read's
+// Moli-first provider. Cases 58-59 adapt to whether the server's
+// Moli binary is present (available -> provider moli; absent ->
+// the merged chain goes Jina -> Chromium).
 import { createQuotaTracker, parseDuckDuckGoHtml, isDuckDuckGoBlockPage, parseJinaSearchResponse, searchWeb, CSE_DAILY_LIMIT } from '../lib/search.js';
 import { fetchRead, parseJinaEnvelope } from '../lib/jina.js';
 
@@ -1565,13 +1572,165 @@ async function main() {
     const r = await request({ method: 'POST', path: '/api/read', headers: auth, body: { url: 'https://example.com' } });
     assert.equal(r.status, 200, `POST /api/read -> ${r.status}: ${r.raw}`);
     assert.equal(r.body.ok, true);
-    assert.ok(r.body.provider === 'jina' || r.body.provider === 'browser', `provider must be jina|browser, got: ${r.raw}`);
-    assert.equal(r.body.title, 'Example Domain', `title must be Example Domain, got: ${r.raw.slice(0, 200)}`);
+    assert.ok(r.body.provider === 'moli' || r.body.provider === 'jina' || r.body.provider === 'browser', `provider must be moli|jina|browser, got: ${r.raw}`);
+    // Moli returns no title (its Markdown has no extracted title);
+    // Jina and the browser read both report 'Example Domain'.
+    if (r.body.provider !== 'moli') {
+      assert.equal(r.body.title, 'Example Domain', `title must be Example Domain, got: ${r.raw.slice(0, 200)}`);
+    }
     assert.ok(typeof r.body.text === 'string' && r.body.text.includes('documentation examples'), `text must mention documentation examples, got: ${r.raw.slice(0, 200)}`);
     report('55. POST /api/read example.com -> provider + Example Domain text', true, `provider=${r.body.provider}`);
   } catch (err) {
     report('55. POST /api/read example.com -> provider + Example Domain text', false, err.message);
   }
+
+  // (56) In-process: lib/moli.js unit tests — stub binaries, no
+  // network, no real Moli needed. A stub that prints canned Markdown
+  // proves fetchMoli shells out correctly; /bin/false proves a
+  // missing/broken binary reports unavailable instead of throwing;
+  // non-http(s) URLs are rejected before any spawn.
+  try {
+    const { fetchMoli, getMoliStatus, parseVersion } = await import('../lib/moli.js');
+    assert.equal(parseVersion('moli 1.1.28'), '1.1.28');
+    assert.equal(parseVersion('moli 1.1.28\n'), '1.1.28');
+    assert.equal(parseVersion('garbage output'), null);
+    assert.equal(parseVersion(''), null);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'moli-unit-'));
+    try {
+      const okStub = path.join(dir, 'moli-ok');
+      fs.writeFileSync(okStub, '#!/bin/sh\nprintf "# Hello\\n\\nStub page.\\n"\n');
+      fs.chmodSync(okStub, 0o755);
+      const failStub = path.join(dir, 'moli-fail');
+      fs.writeFileSync(failStub, '#!/bin/sh\necho "boom" >&2\nexit 1\n');
+      fs.chmodSync(failStub, 0o755);
+      const st = await getMoliStatus({ bin: okStub });
+      assert.equal(st.available, false, 'a stub printing no version must be unavailable');
+      const stFalse = await getMoliStatus({ bin: '/bin/false' });
+      assert.equal(stFalse.available, false, '/bin/false must be unavailable');
+      assert.equal(stFalse.version, null);
+      const stMissing = await getMoliStatus({ bin: '/nonexistent/moli' });
+      assert.equal(stMissing.available, false, 'a missing binary must be unavailable');
+      const r = await fetchMoli('https://example.com', { bin: okStub, timeoutMs: 5000 });
+      assert.ok(r.markdown.includes('Stub page.'), `stub markdown must come back, got: ${JSON.stringify(r)}`);
+      await assert.rejects(fetchMoli('https://example.com', { bin: failStub, timeoutMs: 5000 }), /moli: fetch failed/);
+      await assert.rejects(fetchMoli('https://example.com', { bin: '/nonexistent/moli', timeoutMs: 5000 }), /binary not found/);
+      await assert.rejects(fetchMoli('ftp://example.com/file', { bin: okStub }), /only http\(s\) URLs/);
+      await assert.rejects(fetchMoli('not a url', { bin: okStub }), /invalid URL/);
+      // Real binary, when MOLI_BIN is set for this run: version must
+      // parse and a live example.com fetch must return real Markdown.
+      // Skipped (pass) when MOLI_BIN is unset — the live HTTP cases
+      // below cover the deployed binary instead.
+      if (process.env.MOLI_BIN) {
+        const real = await getMoliStatus({ bin: process.env.MOLI_BIN });
+        assert.equal(real.available, true, `MOLI_BIN must report available, got: ${JSON.stringify(real)}`);
+        assert.match(real.version, /^\d+\.\d+\.\d+$/, `version must parse, got: ${real.version}`);
+        const live = await fetchMoli('https://example.com', { bin: process.env.MOLI_BIN, timeoutMs: 30000 });
+        assert.ok(live.markdown.includes('This domain is for use in documentation examples'),
+          `real Moli fetch must return example.com Markdown, got: ${live.markdown.slice(0, 120)}`);
+        report('56. lib/moli.js unit tests (stubs + real binary via MOLI_BIN)', true, `real version=${real.version}`);
+      } else {
+        report('56. lib/moli.js unit tests (stubs only; MOLI_BIN unset, real-binary part skipped)', true);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  } catch (err) {
+    report('56. lib/moli.js unit tests (stubs + real binary via MOLI_BIN)', false, err.message);
+  }
+
+  // (57) Live HTTP: GET /health reports the Moli leg as
+  // 'available' | 'unavailable' (never missing, never another value).
+  let moliAvailable = false;
+  try {
+    const r = await request({ method: 'GET', path: '/health' });
+    assert.equal(r.status, 200, `GET /health -> ${r.status}: ${r.raw}`);
+    assert.ok(r.body.moli === 'available' || r.body.moli === 'unavailable',
+      `health.moli must be 'available'|'unavailable', got: ${r.raw}`);
+    assert.ok(r.body.moliVersion === null || typeof r.body.moliVersion === 'string',
+      `health.moliVersion must be a string or null, got: ${r.raw}`);
+    moliAvailable = r.body.moli === 'available';
+    report('57. GET /health reports moli available|unavailable', true, `moli=${r.body.moli}, version=${r.body.moliVersion}`);
+  } catch (err) {
+    report('57. GET /health reports moli available|unavailable', false, err.message);
+  }
+
+  // (58) Live HTTP: POST /api/moli/fetch {url, fallback:false} is
+  // Moli-only — 200 + provider 'moli' when the binary is present,
+  // 502 mentioning moli when it is not (no silent Chromium fallback
+  // when the caller explicitly opted out).
+  try {
+    const r = await request({
+      method: 'POST', path: '/api/moli/fetch',
+      headers: auth,
+      body: { url: 'https://example.com', fallback: false },
+    });
+    if (moliAvailable) {
+      assert.equal(r.status, 200, `POST /api/moli/fetch -> ${r.status}: ${r.raw}`);
+      assert.equal(r.body.provider, 'moli', `provider must be 'moli', got: ${r.raw}`);
+      assert.ok(typeof r.body.text === 'string' && r.body.text.includes('This domain is for use in documentation examples'),
+        `text must be example.com Markdown, got: ${(r.body.text || '').slice(0, 120)}`);
+      report('58. POST /api/moli/fetch {fallback:false} -> 200, provider moli', true);
+    } else {
+      assert.equal(r.status, 502, `POST /api/moli/fetch without Moli -> ${r.status}: ${r.raw}`);
+      assert.ok(typeof r.body.error === 'string' && r.body.error.includes('moli'),
+        `502 error must mention moli, got: ${r.raw}`);
+      report('58. POST /api/moli/fetch {fallback:false}, no Moli -> 502 mentioning moli', true, 'binary absent in this run');
+    }
+  } catch (err) {
+    report('58. POST /api/moli/fetch {fallback:false} -> 200 provider moli, or 502 when absent', false, err.message);
+  }
+
+  // (59) Live HTTP: POST /api/read tries Moli first — provider
+  // 'moli' when the binary is present; when it is absent the
+  // merged chain goes Jina -> Chromium ('jina' | 'browser').
+  try {
+    const r = await request({
+      method: 'POST', path: '/api/read',
+      headers: auth,
+      body: { url: 'https://example.com' },
+    });
+    assert.equal(r.status, 200, `POST /api/read -> ${r.status}: ${r.raw}`);
+    if (moliAvailable) {
+      assert.equal(r.body.provider, 'moli', `provider must be 'moli', got: ${r.raw}`);
+      assert.ok(typeof r.body.text === 'string' && r.body.text.includes('This domain is for use in documentation examples'),
+        `text must be example.com Markdown, got: ${(r.body.text || '').slice(0, 120)}`);
+      report('59. POST /api/read -> 200, provider moli (Moli first leg)', true);
+    } else {
+      assert.ok(r.body.provider === 'jina' || r.body.provider === 'browser' || r.body.provider === 'chromium-fallback', `provider must be jina|browser|chromium-fallback, got: ${r.raw}`);
+      assert.ok(typeof r.body.text === 'string' && r.body.text.length > 0, 'fallback must return text');
+      report('59. POST /api/read -> 200, provider jina|browser (no Moli)', true, 'binary absent in this run');
+    }
+  } catch (err) {
+    report('59. POST /api/read -> 200, provider moli, jina, browser or chromium-fallback', false, err.message);
+  }
+
+  // (60) POST /api/moli/fetch validation: no key -> 401, missing
+  // url -> 400, non-boolean fallback -> 400.
+  try {
+    const noKey = await request({
+      method: 'POST', path: '/api/moli/fetch',
+      body: { url: 'https://example.com' },
+    });
+    assert.equal(noKey.status, 401, `POST /api/moli/fetch without key -> ${noKey.status}: ${noKey.raw}`);
+    const noUrl = await request({
+      method: 'POST', path: '/api/moli/fetch',
+      headers: auth,
+      body: {},
+    });
+    assert.equal(noUrl.status, 400, `POST /api/moli/fetch no url -> ${noUrl.status}: ${noUrl.raw}`);
+    assert.ok(typeof noUrl.body.error === 'string' && noUrl.body.error.includes('url is required'),
+      `error must say 'url is required', got: ${noUrl.raw}`);
+    const badFallback = await request({
+      method: 'POST', path: '/api/moli/fetch',
+      headers: auth,
+      body: { url: 'https://example.com', fallback: 'yes' },
+    });
+    assert.equal(badFallback.status, 400, `POST /api/moli/fetch fallback=string -> ${badFallback.status}: ${badFallback.raw}`);
+    assert.ok(typeof badFallback.body.error === 'string' && badFallback.body.error.includes('fallback must be a boolean'),
+      `error must say 'fallback must be a boolean', got: ${badFallback.raw}`);
+    report('60. POST /api/moli/fetch validation -> 401 / 400 / 400', true);
+  } catch (err) {
+    report('60. POST /api/moli/fetch validation -> 401 / 400 / 400', false, err.message);  }
 }
 
 try {

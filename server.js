@@ -11,6 +11,10 @@
  *  - a fresh browser context per task (no cookies/state leak between tasks)
  *  - pages/contexts closed after every task, 60s task timeout
  *  - launch args --no-sandbox --disable-dev-shm-usage for small containers
+ *  - /api/read tries Moli first (lib/moli.js, ~40 MB RSS), then Jina
+ *    Reader (lib/jina.js, plain fetch, free tier), and only then the
+ *    Chromium read — same one-at-a-time queue, so Moli and Chromium
+ *    never run concurrently in 512 MB
  *
  * Auth: every /api/* call must send header `x-api-key: <BROWSER_WORKER_KEY>`.
  * The key lives ONLY in the BROWSER_WORKER_KEY env var — never in code.
@@ -51,7 +55,7 @@ const { sendPush, maskToken } = require('./lib/push');
 const { runAiStudioBuild, isAgentLlmConfigured, agentLlmStatus } = require('./lib/aistudio-agent');
 const { searchWeb, searchStatus } = require('./lib/search');
 const { fetchRead } = require('./lib/jina');
-
+const { fetchMoli, getMoliStatus } = require('./lib/moli');
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const TASK_TIMEOUT_MS = parseInt(process.env.TASK_TIMEOUT_MS || '60000', 10);
 const MAX_QUEUE = parseInt(process.env.MAX_QUEUE || '5', 10);
@@ -549,6 +553,45 @@ async function runRead(url) {
 }
 
 // ---------------------------------------------------------------------------
+// Moli first leg for reads (lib/moli.js). Moli renders the page and dumps
+// Markdown at ~40 MB RSS — far lighter than a Chromium launch on the
+// 512 MB free tier — so /api/read tries it first. ANY Moli failure
+// (binary missing, timeout, empty output, non-zero exit) falls through
+// to the Chromium read; the response `provider` field says which engine
+// actually served the page ('moli' | 'chromium' | 'chromium-fallback').
+// Moli NEVER runs concurrently with Chromium: both legs run inside the
+// same runExclusive() queue. Moli is never used for live sessions,
+// logins, or Cloudflare pages — those stay Chromium-only in
+// /api/browse, /api/job and /api/live, and Moli has no cookie-import
+// path (its fetch takes no session cookies).
+// ---------------------------------------------------------------------------
+async function runMoliFetch(url, allowFallback) {
+  try {
+    // Keep Moli's own deadline comfortably inside TASK_TIMEOUT_MS so
+    // the withTimeout() wrapper still has room to report a failure.
+    const timeoutMs = Math.max(5000, Math.min(TASK_TIMEOUT_MS - 5000, 25000));
+    const { markdown } = await fetchMoli(url, { timeoutMs });
+    const clipped = truncate(markdown.trim());
+    return {
+      ok: true,
+      url,
+      title: '',
+      text: clipped.text,
+      truncated: clipped.truncated,
+      provider: 'moli',
+    };
+  } catch (err) {
+    if (!allowFallback) {
+      err.status = 502;
+      throw err;
+    }
+    console.warn('[moli] fetch failed, falling back to Chromium: ' + err.message);
+    const result = await runRead(url);
+    return { ...result, provider: 'chromium-fallback' };
+  }
+}
+
+// ---------------------------------------------------------------------------
 // GitHub App support
 //
 //  1. GitHub sends installation events to POST /github/webhook. The HMAC
@@ -656,15 +699,20 @@ app.get('/', (req, res) => {
   res.json({
     ok: true,
     service: 'nexus-browser-worker',
-    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/frame', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
+    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/frame', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
   });
 });
 
-app.get('/health', (req, res) => {
+app.get('/health', async (req, res) => {
+  // Moli status is cached 60 s in lib/moli.js, so this never spawns
+  // moli per health-check; a missing binary just reports unavailable.
+  const moli = await getMoliStatus().catch(() => ({ available: false, version: null }));
   res.json({
     ok: true,
     status: 'up',
     browser: browser ? 'ready' : 'idle',
+    moli: moli.available ? 'available' : 'unavailable',
+    moliVersion: moli.version || null,
     queuedTasks: queueLength,
     liveSessions: live.count(),
     uptimeSec: Math.floor(process.uptime()),
@@ -710,9 +758,16 @@ app.post('/api/read', requireAuth, async (req, res) => {
   }
   try {
     const result = await runExclusive(() => withTimeout((async () => {
-      // Jina Reader first (plain fetch, no browser — free tier, no
-      // key); on any failure or empty answer fall back to the
-      // browser path. Callers see the same shape plus `provider`.
+      // Read chain, lightest first, all inside the same one-at-a-time
+      // queue so Moli and Chromium never run concurrently in 512 MB:
+      // Moli (local binary, ~40 MB RSS) -> Jina Reader (plain fetch,
+      // no browser, free tier) -> Chromium read. Callers see the same
+      // shape plus `provider` ('moli' | 'jina' | 'browser').
+      try {
+        return await runMoliFetch(url, false);
+      } catch (moliErr) {
+        console.warn('[read] moli failed (' + (moliErr && moliErr.message ? moliErr.message : moliErr) + '), trying jina');
+      }
       try {
         const jina = await fetchRead(url);
         const clipped = truncate(jina.text);
@@ -730,6 +785,29 @@ app.post('/api/read', requireAuth, async (req, res) => {
         return { ...browser, provider: 'browser' };
       }
     })(), TASK_TIMEOUT_MS));
+    res.json(result);
+  } catch (err) {
+    res.status(err.status || 500).json({ ok: false, error: String((err && err.message) || err) });
+  }
+});
+
+// Moli-only fetch: POST /api/moli/fetch {url, fallback?} ->
+// {ok, url, title, text, truncated, provider}.
+// Moli renders the page and returns Markdown; on any Moli failure it
+// falls back to the Chromium read (provider 'chromium-fallback')
+// unless the caller passes {fallback: false}, in which case a Moli
+// failure answers 502. Same runExclusive() queue as /api/read, so
+// Moli and Chromium never run concurrently in 512 MB.
+app.post('/api/moli/fetch', requireAuth, async (req, res) => {
+  const { url, fallback } = req.body || {};
+  if (!url || typeof url !== 'string') {
+    return res.status(400).json({ ok: false, error: 'url is required' });
+  }
+  if (fallback !== undefined && typeof fallback !== 'boolean') {
+    return res.status(400).json({ ok: false, error: 'fallback must be a boolean' });
+  }
+  try {
+    const result = await runExclusive(() => withTimeout(runMoliFetch(url, fallback !== false), TASK_TIMEOUT_MS));
     res.json(result);
   } catch (err) {
     res.status(err.status || 500).json({ ok: false, error: String((err && err.message) || err) });
