@@ -32,6 +32,29 @@ RUN curl -fsSL -o /tmp/moli.tar.gz \
     && rm -rf /tmp/moli.tar.gz "/tmp/moli-v${MOLI_VERSION}-x86_64-unknown-linux-gnu" \
     && moli --version
 
+# --- OpenCode (opencode-ai) — BEGIN ---
+# OpenCode 1.19.6 (anomalyco/opencode, MIT; npm package `opencode-ai`)
+# — headless coding agent fronted by server.js (`opencode serve` on
+# 127.0.0.1:4096, worker-token gated; see lib/opencode.js and
+# docs/OPENCODE.md). Thin client: the site/app calls the worker's
+# POST /api/opencode/run, never OpenCode directly.
+# CVE-2026-22812 (GHSA-vxw4-wv6m-9hhh, unauthenticated local HTTP
+# server -> RCE, fixed in 1.0.216; server off by default since
+# 1.1.10; GHSA-632h-h47v-g4x4 fixed in 1.18.22; Sep 2026 Pillar RCE
+# patched in 1.18.33): the pin below is past ALL of them. NEVER bind
+# the server to 0.0.0.0 and NEVER pass --mdns/--cors (lib/opencode.js
+# starts it loopback-only with OPENCODE_SERVER_PASSWORD set).
+# Installed as root, before USER pwuser. The symlink guarantees the
+# binary is on PATH for pwuser whatever npm's global bin dir is in
+# this image; the trailing `opencode --version` proves the binary
+# executes here (catches a bad install at build time, not on the
+# phone). NOTE: `opencode-ai` on npm ships OpenCode 1 only (v1.x);
+# OpenCode 2 ships as @opencode/cli — the 1.19.6 pin is deliberate.
+RUN npm install -g opencode-ai@1.19.6 \
+    && ln -sf "$(command -v opencode)" /usr/local/bin/opencode \
+    && opencode --version
+# --- OpenCode (opencode-ai) — END ---
+
 ENV NODE_ENV=production
 ENV PORT=3000
 

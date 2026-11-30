@@ -56,6 +56,7 @@ const { runAiStudioBuild, isAgentLlmConfigured, agentLlmStatus } = require('./li
 const { searchWeb, searchStatus } = require('./lib/search');
 const { fetchRead } = require('./lib/jina');
 const { fetchMoli, getMoliStatus } = require('./lib/moli');
+const { OPENCODE_MODEL_RE, OPENCODE_RUN_TIMEOUT_MS, opencodeConfigured, opencodeInstalled, opencodeStatus, runOpencodePrompt, stopOpencodeServer } = require('./lib/opencode');
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const TASK_TIMEOUT_MS = parseInt(process.env.TASK_TIMEOUT_MS || '60000', 10);
 const MAX_QUEUE = parseInt(process.env.MAX_QUEUE || '5', 10);
@@ -70,6 +71,12 @@ const MAX_TEXT_CHARS = 20000;
 // page text, which the app's model then uses. A task with no url field
 // may name its page inside the task text ("Page: https://...").
 const MAX_TASK_CHARS = 4000;
+// OpenCode runs: prompt cap matches the agent-build prompt cap (8000),
+// model must be a 'provider/model' string when given, title is a
+// short session label. The run itself is capped by
+// OPENCODE_RUN_TIMEOUT_MS (lib/opencode.js, default 120 s).
+const OPENCODE_MAX_PROMPT_CHARS = 8000;
+const OPENCODE_MAX_TITLE_CHARS = 200;
 
 // GitHub App credentials — env vars only, never hardcoded or logged.
 // The private key is often stored as one line with literal \n separators
@@ -699,7 +706,7 @@ app.get('/', (req, res) => {
   res.json({
     ok: true,
     service: 'nexus-browser-worker',
-    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/frame', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
+    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'GET /api/opencode/status', 'POST /api/opencode/run', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/frame', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
   });
 });
 
@@ -977,6 +984,74 @@ function createAgentBuild(req, res) {
 }
 
 app.post('/api/agent/build', requireAuth, createAgentBuild);
+
+// ---------------------------------------------------------------------------
+// OpenCode (lib/opencode.js) — headless coding agent as a thin client.
+//   GET  /api/opencode/status -> {ok, installed, version, pin, running,
+//                                 configured, providers:{gemini,groq,
+//                                 openrouter}, port, hostname, workDir}
+//   POST /api/opencode/run {prompt, model?, title?}
+//        -> {ok, sessionId, text, model}
+// The inner `opencode serve` (127.0.0.1:4096, Basic auth with the
+// worker key) is started lazily on the first run and only when a
+// provider key is configured; without the binary it answers 503
+// 'not installed', without keys 503 'not configured'. The run goes
+// through the same one-at-a-time runExclusive() queue as browsing
+// (free-tier RAM) and is capped at OPENCODE_RUN_TIMEOUT_MS.
+// `model` is an optional 'provider/model' string, e.g.
+// 'google/gemini-2.5-flash'; when omitted and Gemini is configured,
+// lib/opencode.js defaults to 'google/gemini-flash-lite-latest'
+// (opencode's own Google default is the gemini-3-pro-image IMAGE
+// model, which cannot do coding work). NOTE: opencode 1.19.6's
+// Google catalog has no plain 'gemini-3.1-flash-lite' text model (it has
+// gemini-flash-lite-latest / gemini-3.5-flash-lite), so do NOT send
+// the site's default model id here — omit `model` or send one from
+// GET /config/providers of a running server. Provider errors surface
+// as 502 with the provider's message; keys are never logged or
+// returned (status reports booleans only). All runs share one work
+// directory and can read/write files inside it — that is the point
+// of a coding agent; the directory is OPENCODE_WORK_DIR (default
+// <tmpdir>/opencode-work) and is ephemeral on free hosts.
+// ---------------------------------------------------------------------------
+app.get('/api/opencode/status', requireAuth, async (req, res) => {
+  try {
+    res.json({ ok: true, ...(await opencodeStatus()) });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: String((err && err.message) || err) });
+  }
+});
+
+app.post('/api/opencode/run', requireAuth, async (req, res) => {
+  const body = req.body || {};
+  const { prompt, model, title } = body;
+  if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > OPENCODE_MAX_PROMPT_CHARS) {
+    return res.status(400).json({ ok: false, error: 'prompt is required — non-empty string, max ' + OPENCODE_MAX_PROMPT_CHARS + ' characters' });
+  }
+  if (model !== undefined && (typeof model !== 'string' || !OPENCODE_MODEL_RE.test(model))) {
+    return res.status(400).json({ ok: false, error: "model must be a 'provider/model' string, e.g. 'google/gemini-2.5-flash'" });
+  }
+  if (title !== undefined && (typeof title !== 'string' || title.length > OPENCODE_MAX_TITLE_CHARS)) {
+    return res.status(400).json({ ok: false, error: 'title must be a string, max ' + OPENCODE_MAX_TITLE_CHARS + ' characters' });
+  }
+  if (!opencodeInstalled()) {
+    return res.status(503).json({ ok: false, error: 'opencode is not installed on this worker — opencode-ai@1.19.6 is installed by the Dockerfile; redeploy to install it' });
+  }
+  if (!opencodeConfigured()) {
+    return res.status(503).json({ ok: false, error: 'opencode has no provider key configured — set GEMINI_API_KEYS, GROQ_API_KEYS or OPENROUTER_API_KEYS on the worker (env vars, first key of each list is used)' });
+  }
+  try {
+    const result = await runExclusive(() => withTimeout(
+      runOpencodePrompt({ prompt, model, title }),
+      OPENCODE_RUN_TIMEOUT_MS,
+    ));
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    if (err && err.message && err.message.indexOf('task timed out') === 0) {
+      return res.status(504).json({ ok: false, error: 'opencode run timed out after ' + (OPENCODE_RUN_TIMEOUT_MS / 1000) + 's' });
+    }
+    res.status(err.status || 500).json({ ok: false, error: String((err && err.message) || err) });
+  }
+});
 
 // STOP: cancel a running/queued/paused job. The agent checks
 // job._cancelled between steps and stops; runJob() keeps the 'cancelled'
@@ -1394,6 +1469,9 @@ const server = app.listen(PORT, () => {
   // Search status only (configured/quota counts) — searchStatus()
   // returns NO key, so this log is safe.
   console.log('[search] web search:', JSON.stringify(searchStatus()));
+  // OpenCode status only (installed/version booleans + provider
+  // booleans) — opencodeStatus() returns NO key, so this log is safe.
+  opencodeStatus().then((s) => console.log('[opencode]', JSON.stringify(s))).catch(() => {});
   if (!API_KEY) console.warn('WARNING: BROWSER_WORKER_KEY is not set — /api/* will return 503 until it is set.');
 });
 
@@ -1455,6 +1533,7 @@ server.on('upgrade', (req, socket, head) => {
 async function shutdown(signal) {
   console.log('received ' + signal + ', shutting down…');
   server.close(async () => {
+    stopOpencodeServer();
     await closeBrowser();
     process.exit(0);
   });

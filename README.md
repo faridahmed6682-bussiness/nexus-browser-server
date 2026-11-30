@@ -505,6 +505,29 @@ checks for the cancel between steps and stops; the job stays
 unknown id; 400 if the job is already terminal
 (`done` / `failed` / `cancelled`).
 
+## OpenCode coding agent (thin client)
+
+OpenCode 1.19.6 (`opencode-ai`, MIT) is baked into the image and
+fronted by the worker — the site/app never talks to OpenCode
+directly. Full contract, CVE handling, and setup steps:
+[docs/OPENCODE.md](docs/OPENCODE.md).
+
+- `GET /api/opencode/status` (auth) — installed/version, whether a
+  provider key is configured, per-provider booleans (never keys).
+- `POST /api/opencode/run` (auth) — `{"prompt": "...",
+  "model": "google/gemini-2.5-flash", "title": "..."}` (only `prompt`
+  is required) → `{"ok": true, "sessionId": "...", "text": "...",
+  "model": "..."}`. One run at a time, 120 s cap by default.
+- Keys come from env on the **worker** service (set them on Railway /
+  Render): `GEMINI_API_KEYS`, `GROQ_API_KEYS`,
+  `OPENROUTER_API_KEYS` (comma-separated lists, first key of each is
+  used; singular `GEMINI_API_KEY` / `GOOGLE_API_KEY` /
+  `GROQ_API_KEY` / `OPENROUTER_API_KEY` also work). Without any key
+  the run answers 503 — no Google sign-in is ever done by the worker.
+- The inner `opencode serve` binds 127.0.0.1 only, with Basic auth
+  (password = worker key); it is never exposed to the network. See
+  docs/OPENCODE.md for the CVE-2026-22812 handling.
+
 ## Calling it from the Nexus app (Kotlin / OkHttp)
 
 ```kotlin
@@ -644,6 +667,12 @@ never store the App private key on the phone.
 | `EXA_API_KEY` | Only for Exa search (leg 2) | — | Free-tier key, email signup, no card (https://exa.ai). Without it the Exa leg is skipped. |
 | `FIRECRAWL_API_KEY` | Only for Firecrawl search (leg 3) | — | Free-tier key, email signup, no card (https://firecrawl.dev). Without it the Firecrawl leg is skipped. |
 | `SEARXNG_URL` | Only for SearXNG search (leg 5) | — | Base URL of a self-hosted SearXNG instance (no key). Without it the SearXNG leg is skipped. |
+| `GEMINI_API_KEYS` | Only for OpenCode | — | Comma-separated Gemini keys (Google AI Studio, free, no card); first key is used. Singular `GEMINI_API_KEY` / `GOOGLE_API_KEY` also work. Without this, `GROQ_API_KEYS` or `OPENROUTER_API_KEYS`, OpenCode runs answer 503. Keys are entered by the user in the host env vars — never in code. |
+| `GROQ_API_KEYS` | Only for OpenCode | — | Comma-separated Groq keys (free, no card); first key is used. Singular `GROQ_API_KEY` also works. |
+| `OPENROUTER_API_KEYS` | Only for OpenCode | — | Comma-separated OpenRouter keys (free models, no card); first key is used. Singular `OPENROUTER_API_KEY` also works. |
+| `OPENCODE_WORK_DIR` | No | `<tmpdir>/opencode-work` | Directory OpenCode runs share (it can read/write files there). Ephemeral on free hosts without a volume. |
+| `OPENCODE_RUN_TIMEOUT_MS` | No | `120000` | Max time for one OpenCode run (also caps the inner API calls). |
+| `OPENCODE_BIN` | No | `opencode` | Path to the opencode binary (override for a custom install). |
 
 ## Honest limits (free tiers)
 

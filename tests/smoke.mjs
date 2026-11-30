@@ -40,6 +40,13 @@ import path from 'node:path';
 // Moli-first provider. Cases 58-59 adapt to whether the server's
 // Moli binary is present (available -> provider moli; absent ->
 // the merged chain goes Jina -> Chromium).
+// Cases 61-64 are the OpenCode leg (lib/opencode.js): live HTTP
+// checks of GET /api/opencode/status and POST /api/opencode/run
+// validation. Case 64 assumes the server was started WITHOUT any
+// GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS (or their
+// singular forms), so the run ends 503 'not installed' (no binary
+// in this environment) or 'not configured' (binary present, no
+// keys) and never launches a real agent run.
 import { createQuotaTracker, parseDuckDuckGoHtml, isDuckDuckGoBlockPage, parseJinaSearchResponse, searchWeb, CSE_DAILY_LIMIT } from '../lib/search.js';
 import { fetchRead, parseJinaEnvelope } from '../lib/jina.js';
 
@@ -1731,6 +1738,95 @@ async function main() {
     report('60. POST /api/moli/fetch validation -> 401 / 400 / 400', true);
   } catch (err) {
     report('60. POST /api/moli/fetch validation -> 401 / 400 / 400', false, err.message);  }
+
+  // (61) OpenCode status: no key -> 401; with key -> 200 with the
+  // status shape (installed/version/providers booleans, never keys).
+  // Adapts to whether the binary is installed in this environment.
+  try {
+    const noKey = await request({
+      method: 'GET', path: '/api/opencode/status',
+    });
+    assert.equal(noKey.status, 401, `GET /api/opencode/status without key -> ${noKey.status}: ${noKey.raw}`);
+    const r = await request({
+      method: 'GET', path: '/api/opencode/status',
+      headers: auth,
+    });
+    assert.equal(r.status, 200, `GET /api/opencode/status -> ${r.status}: ${r.raw}`);
+    assert.equal(r.body.ok, true, `status ok must be true, got: ${r.raw}`);
+    assert.equal(typeof r.body.installed, 'boolean', `installed must be a boolean, got: ${r.raw}`);
+    assert.ok(r.body.version === null || typeof r.body.version === 'string',
+      `version must be a string or null, got: ${r.raw}`);
+    if (r.body.installed) {
+      assert.equal(r.body.version, '1.19.6', `installed version must be the 1.19.6 pin, got: ${r.raw}`);
+    }
+    assert.equal(r.body.pin, '1.19.6', `pin must be 1.19.6, got: ${r.raw}`);
+    assert.equal(typeof r.body.configured, 'boolean', `configured must be a boolean, got: ${r.raw}`);
+    assert.ok(r.body.providers && typeof r.body.providers === 'object', `providers must be an object, got: ${r.raw}`);
+    for (const p of ['gemini', 'groq', 'openrouter']) {
+      assert.equal(typeof r.body.providers[p], 'boolean', `providers.${p} must be a boolean, got: ${r.raw}`);
+    }
+    assert.equal(r.body.port, 4096, `port must be 4096, got: ${r.raw}`);
+    assert.equal(r.body.hostname, '127.0.0.1', `hostname must be 127.0.0.1 (never 0.0.0.0), got: ${r.raw}`);
+    report('61. GET /api/opencode/status -> 401 without key, 200 status shape with key', true, `installed=${r.body.installed}, version=${r.body.version}`);
+  } catch (err) {
+    report('61. GET /api/opencode/status -> 401 without key, 200 status shape with key', false, err.message);
+  }
+
+  // (62) POST /api/opencode/run without key -> 401.
+  try {
+    const r = await request({
+      method: 'POST', path: '/api/opencode/run',
+      body: { prompt: 'Say hello.' },
+    });
+    assert.equal(r.status, 401, `POST /api/opencode/run without key -> ${r.status}: ${r.raw}`);
+    report('62. POST /api/opencode/run without key -> 401', true);
+  } catch (err) {
+    report('62. POST /api/opencode/run without key -> 401', false, err.message);
+  }
+
+  // (63) POST /api/opencode/run validation: missing/empty/over-long
+  // prompt -> 400, malformed model -> 400, over-long title -> 400.
+  try {
+    const bad = [
+      [{}, 'prompt'],
+      [{ prompt: '   ' }, 'prompt'],
+      [{ prompt: 'x'.repeat(8001) }, 'prompt'],
+      [{ prompt: 'Say hello.', model: 'no-slash-here' }, 'model'],
+      [{ prompt: 'Say hello.', model: 'google/' }, 'model'],
+      [{ prompt: 'Say hello.', title: 't'.repeat(201) }, 'title'],
+    ];
+    for (const [body, word] of bad) {
+      const r = await request({
+        method: 'POST', path: '/api/opencode/run',
+        headers: auth,
+        body,
+      });
+      assert.equal(r.status, 400, `POST /api/opencode/run ${JSON.stringify(body).slice(0, 40)} -> ${r.status}: ${r.raw}`);
+      assert.ok(typeof r.body.error === 'string' && r.body.error.includes(word),
+        `error must mention '${word}', got: ${r.raw}`);
+    }
+    report('63. POST /api/opencode/run validation -> 400 (prompt/model/title)', true);
+  } catch (err) {
+    report('63. POST /api/opencode/run validation -> 400 (prompt/model/title)', false, err.message);
+  }
+
+  // (64) POST /api/opencode/run with a valid prompt but NO provider
+  // keys configured (see header) -> 503 'not installed' (binary
+  // absent here) or 'not configured' (binary present, no keys).
+  // Either way no agent run is launched and no key is spent.
+  try {
+    const r = await request({
+      method: 'POST', path: '/api/opencode/run',
+      headers: auth,
+      body: { prompt: 'Say hello.' },
+    });
+    assert.equal(r.status, 503, `POST /api/opencode/run no keys -> ${r.status}: ${r.raw}`);
+    assert.ok(typeof r.body.error === 'string' && /not installed|not configured/.test(r.body.error),
+      `error must say 'not installed' or 'not configured', got: ${r.raw}`);
+    report('64. POST /api/opencode/run, no provider keys -> 503 not installed / not configured', true, r.body.error.slice(0, 80));
+  } catch (err) {
+    report('64. POST /api/opencode/run, no provider keys -> 503 not installed / not configured', false, err.message);
+  }
 }
 
 try {
