@@ -50,6 +50,7 @@ const { fillForm } = require('./lib/formfill');
 const { sendPush, maskToken } = require('./lib/push');
 const { runAiStudioBuild, isAgentLlmConfigured, agentLlmStatus } = require('./lib/aistudio-agent');
 const { searchWeb, searchStatus } = require('./lib/search');
+const { fetchRead } = require('./lib/jina');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const TASK_TIMEOUT_MS = parseInt(process.env.TASK_TIMEOUT_MS || '60000', 10);
@@ -704,7 +705,27 @@ app.post('/api/read', requireAuth, async (req, res) => {
     return res.status(400).json({ ok: false, error: 'url is required' });
   }
   try {
-    const result = await runExclusive(() => withTimeout(runRead(url), TASK_TIMEOUT_MS));
+    const result = await runExclusive(() => withTimeout((async () => {
+      // Jina Reader first (plain fetch, no browser — free tier, no
+      // key); on any failure or empty answer fall back to the
+      // browser path. Callers see the same shape plus `provider`.
+      try {
+        const jina = await fetchRead(url);
+        const clipped = truncate(jina.text);
+        return {
+          ok: true,
+          url,
+          title: jina.title,
+          text: clipped.text,
+          truncated: clipped.truncated,
+          provider: 'jina',
+        };
+      } catch (err) {
+        console.warn('[read] jina failed (' + (err && err.message ? err.message : err) + '), falling back to browser');
+        const browser = await runRead(url);
+        return { ...browser, provider: 'browser' };
+      }
+    })(), TASK_TIMEOUT_MS));
     res.json(result);
   } catch (err) {
     res.status(err.status || 500).json({ ok: false, error: String((err && err.message) || err) });

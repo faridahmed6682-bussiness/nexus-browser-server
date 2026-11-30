@@ -33,7 +33,8 @@ import path from 'node:path';
 // modules (lib/browser-agent.js + lib/guardrails.js +
 // lib/browser-loop.js) and asserts the interfaces the loop engine
 // calls — it needs no network and no keys.
-import { createQuotaTracker, parseDuckDuckGoHtml, isDuckDuckGoBlockPage, searchWeb, CSE_DAILY_LIMIT } from '../lib/search.js';
+import { createQuotaTracker, parseDuckDuckGoHtml, isDuckDuckGoBlockPage, parseJinaSearchResponse, searchWeb, CSE_DAILY_LIMIT } from '../lib/search.js';
+import { fetchRead, parseJinaEnvelope } from '../lib/jina.js';
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const API_KEY = process.env.TEST_API_KEY || '';
@@ -798,8 +799,9 @@ async function main() {
   // fetchImpl to EVERY leg; each leg throws on HTTP error or empty
   // results and the chain falls through; the first non-empty results
   // win with quotaRemaining null (Google CSE excepted). Chain order:
-  // Tavily -> Exa -> Firecrawl -> Marginalia -> SearXNG -> Mojeek ->
+  // Tavily -> Exa -> Firecrawl -> Jina -> Marginalia -> SearXNG -> Mojeek ->
   // Bing RSS -> Brave -> Google CSE -> DuckDuckGo -> Wikipedia.
+  // (The Jina leg is skipped when JINA_API_KEY is unset.)
   // The stub below dispatches on URL host and counts calls per host.
   // ASSUMPTIONS to reconcile with Worker 2's lib (see handoff report):
   // Exa maps `text` -> snippet; SearXNG maps `content` -> snippet;
@@ -821,7 +823,7 @@ async function main() {
     text: async () => text,
   });
   const zeroCounts = () => ({
-    tavily: 0, exa: 0, firecrawl: 0, marginalia: 0, searxng: 0,
+    tavily: 0, exa: 0, firecrawl: 0, jina: 0, marginalia: 0, searxng: 0,
     mojeek: 0, bing: 0, brave: 0, cse: 0, ddg: 0, wikipedia: 0,
   });
   // Dispatching stub: routes by URL host (SearXNG host taken from the
@@ -844,6 +846,7 @@ async function main() {
     if (u.includes('api.tavily.com')) return pick('tavily');
     if (u.includes('api.exa.ai')) return pick('exa');
     if (u.includes('api.firecrawl.dev')) return pick('firecrawl');
+    if (u.includes('s.jina.ai')) return pick('jina');
     if (u.includes('api2.marginalia-search.com')) return pick('marginalia');
     if (searxngHost) {
       try { if (new URL(u).hostname === searxngHost) return pick('searxng'); } catch { /* not a URL */ }
@@ -1465,6 +1468,109 @@ async function main() {
     report('48. Browse job, no agent keys -> done / not-configured (no browser launched)', true, errText.slice(0, 80));
   } catch (err) {
     report('48. Browse job, no agent keys -> done / not-configured (no browser launched)', false, err.message);
+  }
+
+  // (49) In-process: parseJinaEnvelope strips the Title/URL Source/
+  // Markdown Content envelope and passes plain Markdown through.
+  try {
+    const env = parseJinaEnvelope('Title: Example Domain\nURL Source: https://example.com\nPublished Time: 2026-01-01\nMarkdown Content:\n# Example Domain\n\nHello.\n');
+    assert.equal(env.title, 'Example Domain');
+    assert.ok(env.text.startsWith('# Example Domain'));
+    const plain = parseJinaEnvelope('# Just Markdown\n\nNo envelope.\n');
+    assert.equal(plain.title, '');
+    assert.ok(plain.text.startsWith('# Just Markdown'));
+    report('49. parseJinaEnvelope strips envelope / passes Markdown through', true);
+  } catch (err) {
+    report('49. parseJinaEnvelope strips envelope / passes Markdown through', false, err.message);
+  }
+
+  // (50) In-process: fetchRead with a stub fetch returns {title, text}.
+  try {
+    const stub = async () => ({ ok: true, status: 200, text: async () => 'Title: T\nURL Source: https://x.example\nMarkdown Content:\n# Hi\n' });
+    const r = await fetchRead('https://example.com', stub);
+    assert.equal(r.title, 'T');
+    assert.ok(r.text.includes('# Hi'));
+    report('50. fetchRead (stub) returns title + Markdown text', true);
+  } catch (err) {
+    report('50. fetchRead (stub) returns title + Markdown text', false, err.message);
+  }
+
+  // (51) In-process: fetchRead throws on 404, on empty body, on a bad URL.
+  try {
+    const nf = async () => ({ ok: false, status: 404, text: async () => '' });
+    await assert.rejects(fetchRead('https://example.com/nope', nf), /HTTP 404/);
+    const empty = async () => ({ ok: true, status: 200, text: async () => '   \n' });
+    await assert.rejects(fetchRead('https://example.com', empty), /empty/);
+    await assert.rejects(fetchRead('not-a-url', nf), /http\(s\)/);
+    report('51. fetchRead throws on 404 / empty body / bad URL', true);
+  } catch (err) {
+    report('51. fetchRead throws on 404 / empty body / bad URL', false, err.message);
+  }
+
+  // (52) In-process: parseJinaSearchResponse maps data[] -> results.
+  try {
+    const parsed = parseJinaSearchResponse({ data: [
+      { title: 'A', url: 'https://a.example', description: 'snip A', content: 'long A' },
+      { title: 'B', url: 'https://b.example', content: 'content B' },
+      { title: 'No URL', description: 'dropped' },
+    ] });
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].snippet, 'snip A');
+    assert.equal(parsed[1].snippet, 'content B');
+    assert.equal(parseJinaSearchResponse({ data: [] }).length, 0);
+    report('52. parseJinaSearchResponse maps data[] -> results', true);
+  } catch (err) {
+    report('52. parseJinaSearchResponse maps data[] -> results', false, err.message);
+  }
+
+  // (53) In-process: with JINA_API_KEY set, the chain answers via jina.
+  try {
+    const prev = process.env.JINA_API_KEY;
+    process.env.JINA_API_KEY = 'test-key-jina';
+    try {
+      const counts = zeroCounts();
+      const impls = { jina: () => jsonResponse(200, { data: [{ title: 'J', url: 'https://j.example', description: 'jd' }] }) };
+      const r = await searchWeb('test query', { tracker: createQuotaTracker(path.join(os.tmpdir(), 'jina-smoke-quota.json')), fetchImpl: makeFreeSearchStub(impls, counts) });
+      assert.equal(r.provider, 'jina');
+      assert.equal(r.results.length, 1);
+      assert.equal(counts.jina, 1);
+    } finally {
+      if (prev === undefined) delete process.env.JINA_API_KEY; else process.env.JINA_API_KEY = prev;
+    }
+    report('53. searchWeb with JINA_API_KEY answers via jina leg', true);
+  } catch (err) {
+    report('53. searchWeb with JINA_API_KEY answers via jina leg', false, err.message);
+  }
+
+  // (54) In-process: without JINA_API_KEY the jina leg is skipped (never called).
+  try {
+    const prev = process.env.JINA_API_KEY;
+    delete process.env.JINA_API_KEY;
+    try {
+      const counts = zeroCounts();
+      const r = await searchWeb('test query', { tracker: createQuotaTracker(path.join(os.tmpdir(), 'jina-smoke-quota2.json')), fetchImpl: makeFreeSearchStub({ ddg: freeDdgImpl }, counts) });
+      assert.equal(counts.jina, 0);
+      assert.notEqual(r.provider, 'jina');
+    } finally {
+      if (prev !== undefined) process.env.JINA_API_KEY = prev;
+    }
+    report('54. searchWeb without JINA_API_KEY skips the jina leg', true);
+  } catch (err) {
+    report('54. searchWeb without JINA_API_KEY skips the jina leg', false, err.message);
+  }
+
+  // (55) Live: POST /api/read https://example.com answers with a provider
+  // field and non-empty text (jina when reachable, browser fallback otherwise).
+  try {
+    const r = await request({ method: 'POST', path: '/api/read', headers: auth, body: { url: 'https://example.com' } });
+    assert.equal(r.status, 200, `POST /api/read -> ${r.status}: ${r.raw}`);
+    assert.equal(r.body.ok, true);
+    assert.ok(r.body.provider === 'jina' || r.body.provider === 'browser', `provider must be jina|browser, got: ${r.raw}`);
+    assert.equal(r.body.title, 'Example Domain', `title must be Example Domain, got: ${r.raw.slice(0, 200)}`);
+    assert.ok(typeof r.body.text === 'string' && r.body.text.includes('documentation examples'), `text must mention documentation examples, got: ${r.raw.slice(0, 200)}`);
+    report('55. POST /api/read example.com -> provider + Example Domain text', true, `provider=${r.body.provider}`);
+  } catch (err) {
+    report('55. POST /api/read example.com -> provider + Example Domain text', false, err.message);
   }
 }
 
