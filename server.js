@@ -288,6 +288,19 @@ function isHttpUrl(u) {
   }
 }
 
+// Validate a caller-requested screenshot viewport. Integers only, inside
+// sane bounds; anything else returns null so the caller falls back to
+// the default viewport. Used by POST /api/screenshot — the site's 360px
+// mobile visual-QA check asks for { width: 360, height: 800 }.
+function normalizeViewport(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const width = v.width;
+  const height = v.height;
+  if (!Number.isInteger(width) || !Number.isInteger(height)) return null;
+  if (width < 320 || width > 1920 || height < 480 || height > 2160) return null;
+  return { width, height };
+}
+
 // Cheap CAPTCHA / bot-challenge sniff: page title + a short slice of the
 // visible body text. Runs after navigation, before any result is stored.
 const CHALLENGE_TITLE_RE = /captcha|verify you are human|are you a robot|just a moment|attention required|checking your browser/i;
@@ -396,9 +409,16 @@ async function runPooledScreenshot(url, opts) {
     await applyCookies(context, opts.cookies);
     const page = await context.newPage();
     await applyStealth(page);
+    // A caller-requested viewport must be applied AFTER applyStealth
+    // (which resets the viewport to 1366x768) and BEFORE goto, or the
+    // page lays out at the wrong size. Invalid/absent -> default.
+    const viewport = normalizeViewport(opts.viewport);
+    if (viewport) {
+      await page.setViewportSize(viewport);
+    }
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: STEP_TIMEOUT_DEFAULT });
     await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
-    const shot = await takeSmallScreenshot(page, { selector: opts.selector, clip: opts.clip });
+    const shot = await takeSmallScreenshot(page, { selector: opts.selector, clip: opts.clip, viewport });
     const cookies = await harvestCookies(context);
     return { ok: true, url: page.url(), title: await page.title().catch(() => ''), ...shot, cookies };
   });
@@ -1158,13 +1178,13 @@ app.post('/api/notify', requireAuth, async (req, res) => {
 });
 
 app.post('/api/screenshot', requireAuth, async (req, res) => {
-  const { url, selector, clip, cookies } = req.body || {};
+  const { url, selector, clip, cookies, viewport } = req.body || {};
   if (!isHttpUrl(url)) {
     return res.status(400).json({ error: INVALID_URL_BN_EN });
   }
   try {
     const result = await withTimeout(
-      runPooledScreenshot(url, { selector, clip, cookies }),
+      runPooledScreenshot(url, { selector, clip, cookies, viewport }),
       TASK_TIMEOUT_MS,
     );
     res.json(result);

@@ -201,9 +201,30 @@ async function main() {
     assert.ok(typeof r.body.height === 'number' && r.body.height > 0, 'height must be a positive number');
     assert.ok(typeof r.body.bytes === 'number' && r.body.bytes > 0, 'bytes must be a positive number');
     assert.ok(r.body.bytes < 150000, `bytes must be < 150000, got ${r.body.bytes}`);
+    assert.equal(r.body.width, 800, `default screenshot width must be 800, got ${r.body.width}`);
+    assert.equal(r.body.height, 600, `default screenshot height must be 600, got ${r.body.height}`);
     report('6. POST /api/screenshot -> 200, JPEG < 150000 bytes', true, `${r.body.width}x${r.body.height}, ${r.body.bytes} bytes`);
   } catch (err) {
     report('6. POST /api/screenshot -> 200, JPEG < 150000 bytes', false, err.message);
+  }
+
+  // (6b) POST /api/screenshot {url:"https://example.com", viewport:{width:360,height:800}}
+  // -> 200, JPEG exactly 360x800 (the site's mobile visual-QA check asks for this).
+  try {
+    const r = await request({
+      method: 'POST', path: '/api/screenshot',
+      headers: auth,
+      body: { url: 'https://example.com', viewport: { width: 360, height: 800 } },
+    });
+    assert.equal(r.status, 200, `POST /api/screenshot with viewport -> ${r.status}: ${r.raw}`);
+    assert.ok(typeof r.body.jpegBase64 === 'string' && r.body.jpegBase64.startsWith('/9j/'),
+      'jpegBase64 must be a JPEG data string starting with "/9j/"');
+    assert.equal(r.body.width, 360, `viewport screenshot width must be 360, got ${r.body.width}`);
+    assert.equal(r.body.height, 800, `viewport screenshot height must be 800, got ${r.body.height}`);
+    assert.ok(typeof r.body.bytes === 'number' && r.body.bytes > 0, 'bytes must be a positive number');
+    report('6b. POST /api/screenshot viewport 360x800 -> 200, JPEG 360x800', true, `${r.body.width}x${r.body.height}, ${r.body.bytes} bytes`);
+  } catch (err) {
+    report('6b. POST /api/screenshot viewport 360x800 -> 200, JPEG 360x800', false, err.message);
   }
 
   // (7) POST /api/fill with a nonexistent field -> 200, filledCount 0, notFound length 1
