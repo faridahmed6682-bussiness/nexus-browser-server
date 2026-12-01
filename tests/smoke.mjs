@@ -52,6 +52,8 @@ import { fetchRead, parseJinaEnvelope } from '../lib/jina.js';
 // Cases 65-67 are the mini bash-tool agent cases (lib/mini-agent.js).
 // Case 67 assumes the same no-BROWSER_AGENT_*-keys start as cases
 // 17-18 (the mini job ends 'not-configured' fast and no bash runs).
+// Cases 70-72 are the browser-parity Phase 3 live input cases
+// (hover / upload / downloads) — local pages only, no external network.
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const API_KEY = process.env.TEST_API_KEY || '';
@@ -2014,6 +2016,132 @@ async function main() {
     }
   } catch (err) {
     report('69. Live history: 409-gated actions, history readable while paused, 404 after close', false, err.message);
+  }
+
+  // (70-72) Phase 3 input parity: hover, file upload, live-tab downloads.
+  // Local pages only — no external network. One shared session; each
+  // case reports on its own so a hover failure does not hide the
+  // upload/download verdicts.
+  {
+    const pages = http.createServer((req, res) => {
+      if (req.url === '/file.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename="notes.txt"' });
+        res.end('download-content-123');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<!doctype html><title>Input Page</title>
+        <div id="hover-target" style="width:200px;height:100px;background:#ccc">hover me</div>
+        <div id="hover-state">not hovered</div>
+        <input type="file" id="f"><div id="name">none</div>
+        <a href="/file.txt" download>download notes</a>
+        <script>
+          document.getElementById('hover-target').addEventListener('mouseover', () => { document.getElementById('hover-state').textContent = 'hovered'; });
+          document.getElementById('f').addEventListener('change', (e) => { document.getElementById('name').textContent = e.target.files[0] ? e.target.files[0].name : 'none'; });
+        </script>`);
+    });
+    await new Promise((resolve) => pages.listen(0, '127.0.0.1', resolve));
+    const localPort = pages.address().port;
+    const pageUrl = `http://127.0.0.1:${localPort}/`;
+    let sessionId = '';
+    try {
+      const started = await request({ method: 'POST', path: '/api/live/start', headers: auth, body: { url: pageUrl } });
+      assert.equal(started.status, 200, `POST /api/live/start -> ${started.status}: ${started.raw}`);
+      sessionId = started.body && started.body.sessionId;
+      assert.ok(typeof sessionId === 'string' && sessionId.length > 0, `expected {sessionId}, got: ${started.raw}`);
+    } catch (err) {
+      report('70. Live hover: x/y + selector move the pointer (mouseover fires), no target errors', false, `session start failed: ${err.message}`);
+      report('71. Live upload: file lands on the input (change sees its name); oversize/missing fail plainly', false, `session start failed: ${err.message}`);
+      report('72. Live downloads: link click saves the file, list + bytes serve it, close drops it', false, `session start failed: ${err.message}`);
+    }
+    if (sessionId) {
+      const act = (action, extra = {}) => request({ method: 'POST', path: `/api/live/${sessionId}/action`, headers: auth, body: { action, ...extra } });
+      const evalJs = async (expression) => {
+        const r = await act('evaluate', { expression });
+        assert.equal(r.status, 200, `evaluate -> ${r.status}: ${r.raw}`);
+        return r.body.result;
+      };
+
+      // 70. Hover by x/y moves the pointer without clicking: the
+      // mouseover listener fires. Selector hover answers ok too, and
+      // a hover with neither x/y nor selector is a plain error.
+      try {
+        const hovered = await act('hover', { x: 50, y: 30 });
+        assert.equal(hovered.status, 200, `hover x/y -> ${hovered.status}: ${hovered.raw}`);
+        assert.equal(await evalJs(`document.getElementById('hover-state').textContent`), 'hovered',
+          'hover must fire the mouseover listener');
+        const hoverSel = await act('hover', { selector: '#hover-target' });
+        assert.equal(hoverSel.status, 200, `hover selector -> ${hoverSel.status}: ${hoverSel.raw}`);
+        const hoverBad = await act('hover', {});
+        assert.equal(hoverBad.status, 500, `hover with no target must fail, got ${hoverBad.status}: ${hoverBad.raw}`);
+        assert.ok(typeof hoverBad.body.error === 'string' && /hover needs/.test(hoverBad.body.error),
+          `hover error must name the missing target, got: ${hoverBad.raw}`);
+        report('70. Live hover: x/y + selector move the pointer (mouseover fires), no target errors', true);
+      } catch (err) {
+        report('70. Live hover: x/y + selector move the pointer (mouseover fires), no target errors', false, err.message);
+      }
+
+      // 71. Upload: the file lands on the page's file input (no
+      // selector — the first visible input wins) and the change event
+      // sees its name. Oversize and missing-data uploads fail plainly.
+      try {
+        const up = await request({
+          method: 'POST', path: `/api/live/${sessionId}/upload`, headers: auth,
+          body: { fileName: 'hello.txt', mimeType: 'text/plain', base64: Buffer.from('hello upload').toString('base64') },
+        });
+        assert.equal(up.status, 200, `upload -> ${up.status}: ${up.raw}`);
+        assert.equal(up.body.fileName, 'hello.txt', `upload must echo the file name, got: ${up.raw}`);
+        assert.equal(await evalJs(`document.getElementById('name').textContent`), 'hello.txt',
+          'the file input must hold the uploaded file');
+        const big = await request({
+          method: 'POST', path: `/api/live/${sessionId}/upload`, headers: auth,
+          body: { fileName: 'big.bin', base64: Buffer.alloc(600 * 1024, 1).toString('base64') },
+        });
+        assert.equal(big.status, 500, `600 KB upload must fail, got ${big.status}: ${big.raw}`);
+        assert.ok(typeof big.body.error === 'string' && /500 KB/.test(big.body.error),
+          `oversize error must name the 500 KB cap, got: ${big.raw}`);
+        const empty = await request({
+          method: 'POST', path: `/api/live/${sessionId}/upload`, headers: auth,
+          body: { fileName: 'x.txt' },
+        });
+        assert.equal(empty.status, 500, `upload without data must fail, got ${empty.status}: ${empty.raw}`);
+        report('71. Live upload: file lands on the input (change sees its name); oversize/missing fail plainly', true);
+      } catch (err) {
+        report('71. Live upload: file lands on the input (change sees its name); oversize/missing fail plainly', false, err.message);
+      }
+
+      // 72. Downloads: clicking the download link saves the file into
+      // the session; the list names it and the bytes route serves its
+      // exact contents. Unknown ids 404; closing the session drops it.
+      try {
+        const clicked = await act('click', { selector: 'a' });
+        assert.equal(clicked.status, 200, `click download link -> ${clicked.status}: ${clicked.raw}`);
+        let listed = null;
+        const dlDeadline = Date.now() + 10000;
+        while (Date.now() < dlDeadline) {
+          const l = await request({ method: 'GET', path: `/api/live/${sessionId}/downloads`, headers: auth });
+          assert.equal(l.status, 200, `GET downloads -> ${l.status}: ${l.raw}`);
+          if (Array.isArray(l.body.downloads) && l.body.downloads.length > 0) { listed = l.body.downloads; break; }
+          await sleep(500);
+        }
+        assert.ok(listed && listed.length === 1, `one download must be listed, got: ${JSON.stringify(listed)}`);
+        assert.equal(listed[0].fileName, 'notes.txt', `download file name must be notes.txt, got: ${JSON.stringify(listed[0])}`);
+        assert.equal(listed[0].size, 20, `download size must be 20 bytes, got: ${String(listed[0].size)}`);
+        const bytes = await request({ method: 'GET', path: `/api/live/${sessionId}/downloads/${listed[0].id}`, headers: auth });
+        assert.equal(bytes.status, 200, `GET download bytes -> ${bytes.status}`);
+        assert.equal(bytes.raw, 'download-content-123', `download bytes must match the file, got: ${JSON.stringify(bytes.raw)}`);
+        const missing = await request({ method: 'GET', path: `/api/live/${sessionId}/downloads/no-such-id`, headers: auth });
+        assert.equal(missing.status, 404, `unknown download id must 404, got ${missing.status}: ${missing.raw}`);
+        const closed = await request({ method: 'POST', path: `/api/live/${sessionId}/close`, headers: auth, body: {} });
+        assert.equal(closed.status, 200, `close -> ${closed.status}: ${closed.raw}`);
+        const gone = await request({ method: 'GET', path: `/api/live/${sessionId}/downloads`, headers: auth });
+        assert.equal(gone.status, 404, `downloads after close must 404, got ${gone.status}: ${gone.raw}`);
+        report('72. Live downloads: link click saves the file, list + bytes serve it, close drops it', true);
+      } catch (err) {
+        report('72. Live downloads: link click saves the file, list + bytes serve it, close drops it', false, err.message);
+      }
+    }
+    await new Promise((resolve) => pages.close(resolve));
   }
 }
 

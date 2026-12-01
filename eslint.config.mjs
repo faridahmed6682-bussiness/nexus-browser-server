@@ -30,7 +30,7 @@ export default [
     // These files embed browser-context code inside page.evaluate(...)
     // callbacks (serialised and run in the page), so `window` / `document`
     // / `InputEvent` are real globals there, not Node mistakes.
-    files: ['server.js', 'lib/aistudio-agent.js', 'lib/stealth.js'],
+    files: ['server.js', 'lib/aistudio-agent.js', 'lib/stealth.js', 'lib/liveSessions.js'],
     languageOptions: {
       globals: { ...globals.node, ...globals.browser },
     },

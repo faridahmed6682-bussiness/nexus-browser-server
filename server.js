@@ -727,7 +727,7 @@ app.get('/', (req, res) => {
   res.json({
     ok: true,
     service: 'nexus-browser-worker',
-    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/agent/mini', 'GET /api/opencode/status', 'POST /api/opencode/run', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/history', 'GET /api/live/:id/frame', 'GET /api/live/:id/snapshot', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
+    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/agent/mini', 'GET /api/opencode/status', 'POST /api/opencode/run', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/history', 'GET /api/live/:id/frame', 'GET /api/live/:id/snapshot', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/upload', 'GET /api/live/:id/downloads', 'GET /api/live/:id/downloads/:downloadId', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
   });
 });
 
@@ -1239,7 +1239,11 @@ app.post('/api/fill', requireAuth, async (req, res) => {
 //                              clickCount, key, kind, deltaX, deltaY}
 //   POST /api/live/:id/action {action:'goto'|'click'|'type'|'press'|
 //                              'screenshot'|'evaluate'|'back'|'forward'|
-//                              'reload', ...}
+//                              'reload'|'hover', ...}
+//   POST /api/live/:id/upload {selector?, fileName, mimeType?, base64}
+//        -> sets the file on the page's file input (max 500 KB)
+//   GET  /api/live/:id/downloads -> files the tab downloaded
+//   GET  /api/live/:id/downloads/:downloadId -> the file bytes
 //   POST /api/live/:id/pause  {paused: true|false}
 //   POST /api/live/:id/close  -> closes the session
 //   POST /api/live/google-cookies {cookies:[...]} or {cookiesText:"..."} -> import Google sign-in cookies (docs/GOOGLE_SIGNIN.md)
@@ -1390,6 +1394,45 @@ app.post('/api/live/:id/action', requireAuth, async (req, res) => {
   } catch (err) {
     res.status(err.status || 500).json({ ok: false, error: String((err && err.message) || err) });
   }
+});
+
+// Phase 3 — live-tab file upload: the Browser tab's file picker sends
+// one file (base64 JSON, max 500 KB — the server's express.json limit
+// is 1 MB) and the session sets it on the page's file input. NOT
+// pause-gated: the upload comes from the user driving the tab, like
+// /input (the agent has no upload tool).
+app.post('/api/live/:id/upload', requireAuth, async (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  try {
+    res.json(await session.upload(req.body || {}));
+  } catch (err) {
+    res.status(err.status || 500).json({ ok: false, error: String((err && err.message) || err) });
+  }
+});
+
+// Phase 3 — live-tab downloads: files the page downloaded, saved into
+// the session's temp dir (deleted when the session closes). The list
+// carries metadata only; the bytes route streams one file by its
+// server-generated id (never a user path, so it cannot escape the dir).
+app.get('/api/live/:id/downloads', requireAuth, (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  res.json(session.downloads());
+});
+
+app.get('/api/live/:id/downloads/:downloadId', requireAuth, (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  const file = session.downloadFile(req.params.downloadId);
+  if (!file) return res.status(404).json({ ok: false, error: 'download not found' });
+  res.set('Content-Type', file.mimeType || 'application/octet-stream');
+  res.set('Content-Disposition', 'attachment; filename="' + String(file.fileName).replace(/["\r\n]/g, '') + '"');
+  res.set('Content-Length', String(file.size));
+  fs.createReadStream(file.path).on('error', () => {
+    if (!res.headersSent) res.status(404).json({ ok: false, error: 'download not found' });
+    else res.end();
+  }).pipe(res);
 });
 
 app.post('/api/live/:id/pause', requireAuth, (req, res) => {
