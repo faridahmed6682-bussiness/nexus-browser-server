@@ -107,7 +107,7 @@ app.use((req, res, next) => {
 // ---------------------------------------------------------------------------
 let browser = null;
 let browserLaunching = null;
-// Real Chromium version ("131.0.6778.33") from the launched browser —
+// Real Chromium version ("147.0.7727.15") from the launched browser —
 // the context user agent is built from it so the UA version always
 // matches the engine (a version mismatch is itself a bot signal).
 let chromeVersion = '';
@@ -707,7 +707,7 @@ app.get('/', (req, res) => {
   res.json({
     ok: true,
     service: 'nexus-browser-worker',
-    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/agent/mini', 'GET /api/opencode/status', 'POST /api/opencode/run', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/frame', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
+    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/agent/mini', 'GET /api/opencode/status', 'POST /api/opencode/run', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/frame', 'GET /api/live/:id/snapshot', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
   });
 });
 
@@ -1213,6 +1213,7 @@ app.post('/api/fill', requireAuth, async (req, res) => {
 //   GET  /api/live            -> {ok, sessions: [status...]}
 //   GET  /api/live/:id        -> session status
 //   GET  /api/live/:id/frame  -> one-shot JPEG (binary, fallback)
+//   GET  /api/live/:id/snapshot -> {ok, sessionId, url, title, ariaSnapshot}
 //   POST /api/live/:id/input  {type:'mouse'|'key', x, y, button,
 //                              clickCount, key, kind, deltaX, deltaY}
 //   POST /api/live/:id/action {action:'goto'|'click'|'type'|'press'|
@@ -1319,6 +1320,16 @@ app.get('/api/live/:id/frame', requireAuth, async (req, res) => {
     res.set('Content-Type', 'image/jpeg');
     res.set('Cache-Control', 'no-store');
     res.send(buf);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: String((err && err.message) || err) });
+  }
+});
+
+app.get('/api/live/:id/snapshot', requireAuth, async (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  try {
+    res.json(await session.snapshot());
   } catch (err) {
     res.status(500).json({ ok: false, error: String((err && err.message) || err) });
   }

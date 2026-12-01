@@ -14,7 +14,7 @@ authenticated endpoints and never talks to OpenCode directly.
   `opencode-ai` on npm ships OpenCode **1** only (v1.x); OpenCode 2
   ships as `@opencode/cli` — the 1.19.6 pin is deliberate.
 - Runtime: Node 20, Playwright image (`mcr.microsoft.com/playwright:
-  v1.49.1-jammy`). No new npm dependencies were added for this
+  v1.59.1-jammy`). No new npm dependencies were added for this
   (lib/opencode.js uses Node built-ins + global fetch only).
 - Code: `lib/opencode.js` (server lifecycle + provider keys),
   routes in `server.js` (`GET /api/opencode/status`,
