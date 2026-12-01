@@ -52,7 +52,7 @@ const { takeSmallScreenshot } = require('./lib/screenshot');
 const { captureDownload } = require('./lib/downloads');
 const { fillForm } = require('./lib/formfill');
 const { sendPush, maskToken } = require('./lib/push');
-const { runAiStudioBuild, isAgentLlmConfigured, agentLlmStatus } = require('./lib/aistudio-agent');
+const { runAiStudioBuild, agentLlmStatus } = require('./lib/aistudio-agent');
 const { runMiniAgent } = require('./lib/mini-agent');
 const { searchWeb, searchStatus } = require('./lib/search');
 const { fetchRead } = require('./lib/jina');
@@ -107,7 +107,7 @@ app.use((req, res, next) => {
 // ---------------------------------------------------------------------------
 let browser = null;
 let browserLaunching = null;
-// Real Chromium version ("131.0.6778.33") from the launched browser —
+// Real Chromium version ("147.0.7727.15") from the launched browser —
 // the context user agent is built from it so the UA version always
 // matches the engine (a version mismatch is itself a bot signal).
 let chromeVersion = '';
@@ -467,7 +467,7 @@ async function runSteps(page, steps) {
       case 'select': {
         try {
           await page.selectOption(step.selector, step.text, { timeout });
-        } catch (e) {
+        } catch (_) {
           await page.selectOption(step.selector, { label: step.text }, { timeout });
         }
         break;
@@ -707,7 +707,7 @@ app.get('/', (req, res) => {
   res.json({
     ok: true,
     service: 'nexus-browser-worker',
-    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/agent/mini', 'GET /api/opencode/status', 'POST /api/opencode/run', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/frame', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
+    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/agent/mini', 'GET /api/opencode/status', 'POST /api/opencode/run', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/frame', 'GET /api/live/:id/snapshot', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
   });
 });
 
@@ -841,7 +841,7 @@ app.post('/api/search', requireAuth, async (req, res) => {
   try {
     const result = await searchWeb(q.trim());
     res.json({ ok: true, ...result });
-  } catch (err) {
+  } catch (_) {
     res.status(502).json({ ok: false, error: 'খোঁজা যায়নি — Google ও DuckDuckGo দুটোই সাড়া দেয়নি · Search failed — both Google and DuckDuckGo are unreachable' });
   }
 });
@@ -1213,6 +1213,7 @@ app.post('/api/fill', requireAuth, async (req, res) => {
 //   GET  /api/live            -> {ok, sessions: [status...]}
 //   GET  /api/live/:id        -> session status
 //   GET  /api/live/:id/frame  -> one-shot JPEG (binary, fallback)
+//   GET  /api/live/:id/snapshot -> {ok, sessionId, url, title, ariaSnapshot}
 //   POST /api/live/:id/input  {type:'mouse'|'key', x, y, button,
 //                              clickCount, key, kind, deltaX, deltaY}
 //   POST /api/live/:id/action {action:'goto'|'click'|'type'|'press'|
@@ -1280,7 +1281,7 @@ app.post('/api/live/start', requireAuth, async (req, res) => {
 //        phone refreshes its encrypted stored copy from this).
 app.post('/api/live/google-cookies', requireAuth, async (req, res) => {
   const body = req.body || {};
-  let cookies = [];
+  let cookies;
   if (Array.isArray(body.cookies)) {
     cookies = body.cookies;
   } else if (typeof body.cookiesText === 'string') {
@@ -1319,6 +1320,16 @@ app.get('/api/live/:id/frame', requireAuth, async (req, res) => {
     res.set('Content-Type', 'image/jpeg');
     res.set('Cache-Control', 'no-store');
     res.send(buf);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: String((err && err.message) || err) });
+  }
+});
+
+app.get('/api/live/:id/snapshot', requireAuth, async (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  try {
+    res.json(await session.snapshot());
   } catch (err) {
     res.status(500).json({ ok: false, error: String((err && err.message) || err) });
   }
@@ -1466,7 +1477,7 @@ app.post('/api/github/installation-token', requireAuth, async (req, res) => {
   let jwt;
   try {
     jwt = buildGitHubAppJwt();
-  } catch (err) {
+  } catch (_) {
     return res.status(503).json({ ok: false, error: 'could not sign GitHub App JWT — check GITHUB_APP_PRIVATE_KEY' });
   }
   try {
@@ -1546,7 +1557,7 @@ function rejectUpgrade(socket, status, message) {
 
 server.on('upgrade', (req, socket, head) => {
   let sessionId;
-  let key = '';
+  let key;
   try {
     const u = new URL(req.url || '', 'http://localhost');
     const m = u.pathname.match(/^\/api\/live\/([^/]+)\/stream$/);

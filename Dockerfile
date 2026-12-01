@@ -1,7 +1,7 @@
 # Nexus Browser Worker — Playwright + Chromium on Node 20.
 # Uses the official Playwright image so Chromium and its system
 # dependencies are already installed (no `playwright install` step).
-FROM mcr.microsoft.com/playwright:v1.49.1-jammy
+FROM mcr.microsoft.com/playwright:v1.59.1-jammy
 
 WORKDIR /app
 

@@ -268,7 +268,7 @@ class FakeLocator {
     this.page.fills.push({ key: this.opts.key, value });
   }
 
-  async selectOption(value) {
+  async selectOption(_value) {
     this.page.fills.push({ key: this.opts.key, value: '(select)' });
   }
 

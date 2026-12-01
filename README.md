@@ -716,8 +716,8 @@ never store the App private key on the phone.
 | `lib/stealth.js` | Desktop-Chrome fingerprint + human-like mouse/typing. |
 | `docs/KEEP_ALIVE.md` | Keep-alive with free cron-job.org (BN+EN) + honest credit note. |
 | `lib/liveSessions.js` | Live browser sessions: pooled context + page held open, CDP screencast, pause flag, idle sweep. |
-| `package.json` | `express` + `playwright` (pinned 1.49.1, matching the image) + `ws` (live screencast). |
-| `Dockerfile` | Official Playwright image (`v1.49.1-jammy`), runs as `pwuser`. |
+| `package.json` | `express` + `playwright` (pinned 1.59.1, matching the image) + `ws` (live screencast). |
+| `Dockerfile` | Official Playwright image (`v1.59.1-jammy`), runs as `pwuser`. |
 | `railway.json` | Railway: Dockerfile build, `/health` check, restart on failure. |
 | `render.yaml` | Render: Docker web service, free plan, generated API key. |
 | `.env.example` | Local-run env template (never commit a real `.env`). |
