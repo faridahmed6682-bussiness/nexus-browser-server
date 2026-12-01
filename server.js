@@ -48,6 +48,7 @@ const { LiveSessionManager } = require('./lib/liveSessions');
 const { applyCookies, harvestCookies } = require('./lib/sessions');
 const { applyStealth, VIEWPORT, LOCALE, TIMEZONE_ID, buildDesktopUserAgent } = require('./lib/stealth');
 const googleCookies = require('./lib/googleCookies');
+const siteCookies = require('./lib/siteCookies');
 const { takeSmallScreenshot } = require('./lib/screenshot');
 const { captureDownload } = require('./lib/downloads');
 const { fillForm } = require('./lib/formfill');
@@ -259,7 +260,7 @@ const live = new LiveSessionManager({
   getPool,
   applyStealth,
   applyCookies,
-  getStoredCookies: () => googleCookies.getAll(),
+  getStoredCookies: () => [...googleCookies.getAll(), ...siteCookies.getAll()],
   isHttpUrl,
 });
 
@@ -727,7 +728,7 @@ app.get('/', (req, res) => {
   res.json({
     ok: true,
     service: 'nexus-browser-worker',
-    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/agent/mini', 'GET /api/opencode/status', 'POST /api/opencode/run', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/history', 'GET /api/live/:id/frame', 'GET /api/live/:id/snapshot', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/upload', 'GET /api/live/:id/downloads', 'GET /api/live/:id/downloads/:downloadId', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
+    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/agent/mini', 'GET /api/opencode/status', 'POST /api/opencode/run', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/history', 'GET /api/live/:id/frame', 'GET /api/live/:id/snapshot', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/upload', 'GET /api/live/:id/downloads', 'GET /api/live/:id/downloads/:downloadId', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/site-cookies', 'GET /api/live/site-cookies', 'DELETE /api/live/site-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
   });
 });
 
@@ -1249,6 +1250,9 @@ app.post('/api/fill', requireAuth, async (req, res) => {
 //   POST /api/live/google-cookies {cookies:[...]} or {cookiesText:"..."} -> import Google sign-in cookies (docs/GOOGLE_SIGNIN.md)
 //   GET  /api/live/google-cookies -> {ok, stored, domains} (counts only, never values)
 //   DELETE /api/live/google-cookies -> clears the server store
+//   POST /api/live/site-cookies {cookies:[...]} or {cookiesText:"..."} -> import sign-in cookies for ANY site (docs/SITE_COOKIES.md)
+//   GET  /api/live/site-cookies -> {ok, stored, domains} (counts only, never values)
+//   DELETE /api/live/site-cookies -> clears the server store
 //   POST /api/live/:id/cookies {cookies:[...]} -> inject into a live session
 //   GET  /api/live/:id/cookies -> harvest the session's cookies
 //   WS   /api/live/:id/stream?key=<BROWSER_WORKER_KEY>
@@ -1325,6 +1329,40 @@ app.get('/api/live/google-cookies', requireAuth, (req, res) => {
 
 app.delete('/api/live/google-cookies', requireAuth, (req, res) => {
   googleCookies.clear();
+  res.json({ ok: true, cleared: true, stored: 0 });
+});
+
+// -- All-sites sign-in cookies for live sessions (Phase 4) -----------------
+// Same flow as the Google store above, without the Google-only filter:
+// the user signs in to ANY site in his own Chrome, exports cookies.txt
+// and imports it here; the stored cookies are auto-applied to every new
+// live session before navigation (alongside the Google cookies), so the
+// site opens already signed in. Same security rules: cookie VALUES are
+// never logged and never returned by the status endpoints — only counts
+// and domain names. Passwords are never accepted here.
+//   POST   /api/live/site-cookies {cookies:[...]} or {cookiesText:"..."} (Netscape cookies.txt)
+//   GET    /api/live/site-cookies -> {ok, stored, domains}
+//   DELETE /api/live/site-cookies -> clears the server store
+app.post('/api/live/site-cookies', requireAuth, async (req, res) => {
+  const body = req.body || {};
+  let cookies;
+  if (Array.isArray(body.cookies)) {
+    cookies = body.cookies;
+  } else if (typeof body.cookiesText === 'string') {
+    cookies = googleCookies.parseNetscapeCookies(body.cookiesText);
+  } else {
+    return res.status(400).json({ ok: false, error: 'cookies (array) or cookiesText (Netscape cookies.txt) is required' });
+  }
+  const kept = siteCookies.set(cookies);
+  res.json({ ok: true, stored: kept.length, domains: siteCookies.domains() });
+});
+
+app.get('/api/live/site-cookies', requireAuth, (req, res) => {
+  res.json({ ok: true, stored: siteCookies.count(), domains: siteCookies.domains() });
+});
+
+app.delete('/api/live/site-cookies', requireAuth, (req, res) => {
+  siteCookies.clear();
   res.json({ ok: true, cleared: true, stored: 0 });
 });
 
