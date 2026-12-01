@@ -1240,7 +1240,8 @@ app.post('/api/fill', requireAuth, async (req, res) => {
 //                              clickCount, key, kind, deltaX, deltaY}
 //   POST /api/live/:id/action {action:'goto'|'click'|'type'|'press'|
 //                              'screenshot'|'evaluate'|'back'|'forward'|
-//                              'reload'|'hover', ...}
+//                              'reload'|'hover'|'viewport'|'pdf'|
+//                              'adblock', ...}
 //   POST /api/live/:id/upload {selector?, fileName, mimeType?, base64}
 //        -> sets the file on the page's file input (max 500 KB)
 //   GET  /api/live/:id/downloads -> files the tab downloaded
