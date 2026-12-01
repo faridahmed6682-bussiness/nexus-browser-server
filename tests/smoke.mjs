@@ -1902,6 +1902,119 @@ async function main() {
     report('67. Mini job, no agent keys -> done / not-configured (no bash executed)', true, errText.slice(0, 80));
   } catch (err) {
     report('67. Mini job, no agent keys -> done / not-configured (no bash executed)', false, err.message);  }
+
+  // (68-69) Live navigation: back / forward / reload / history.
+  // Local two-page server only — no external network (example.com is
+  // unreachable from the sandbox). Proves the Phase 2 worker verbs and
+  // the read-only history route, including the pause gate (agent
+  // actions 409 while paused, history still answers).
+  try {
+    const pages = http.createServer((req, res) => {
+      if (req.url === '/b') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<!doctype html><title>Page B</title><h1>Page B</h1><a href="/a">to A</a>');
+      } else {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<!doctype html><title>Page A</title><h1>Page A</h1><a href="/b">to B</a>');
+      }
+    });
+    await new Promise((resolve) => pages.listen(0, '127.0.0.1', resolve));
+    const localPort = pages.address().port;
+    const pageA = `http://127.0.0.1:${localPort}/a`;
+    const pageB = `http://127.0.0.1:${localPort}/b`;
+    try {
+      const started = await request({ method: 'POST', path: '/api/live/start', headers: auth, body: { url: pageA } });
+      assert.equal(started.status, 200, `POST /api/live/start -> ${started.status}: ${started.raw}`);
+      const sessionId = started.body && started.body.sessionId;
+      assert.ok(typeof sessionId === 'string' && sessionId.length > 0, `expected {sessionId}, got: ${started.raw}`);
+      const act = (action, extra = {}) => request({ method: 'POST', path: `/api/live/${sessionId}/action`, headers: auth, body: { action, ...extra } });
+      const hist = () => request({ method: 'GET', path: `/api/live/${sessionId}/history`, headers: auth });
+
+      // Fresh tab: no history either way.
+      let h = await hist();
+      assert.equal(h.status, 200, `GET history (fresh) -> ${h.status}: ${h.raw}`);
+      assert.equal(h.body.canGoBack, false, 'fresh tab must not go back');
+      assert.equal(h.body.canGoForward, false, 'fresh tab must not go forward');
+
+      // Second page: back opens, forward stays shut.
+      const toB = await act('goto', { url: pageB });
+      assert.equal(toB.status, 200, `goto B -> ${toB.status}: ${toB.raw}`);
+      h = await hist();
+      assert.equal(h.body.canGoBack, true, 'after goto B, back must be available');
+      assert.equal(h.body.canGoForward, false, 'after goto B, forward must stay shut');
+      assert.ok(typeof h.body.url === 'string' && h.body.url.includes('/b'), `history url must be page B, got: ${h.body.url}`);
+
+      // Back: lands on A, forward opens, navigated:true.
+      const back = await act('back');
+      assert.equal(back.status, 200, `back -> ${back.status}: ${back.raw}`);
+      assert.equal(back.body.navigated, true, 'back must navigate when history exists');
+      assert.ok(typeof back.body.url === 'string' && back.body.url.includes('/a'), `back must land on page A, got: ${back.body.url}`);
+      assert.equal(back.body.canGoBack, false, 'on page A, back must be shut');
+      assert.equal(back.body.canGoForward, true, 'on page A, forward must be open');
+
+      // Back again at the start: a normal no-op, not an error.
+      const backAgain = await act('back');
+      assert.equal(backAgain.status, 200, `back at start -> ${backAgain.status}: ${backAgain.raw}`);
+      assert.equal(backAgain.body.navigated, false, 'back at the start must report navigated:false');
+      assert.ok(typeof backAgain.body.url === 'string' && backAgain.body.url.includes('/a'), 'back at the start must stay on page A');
+
+      // Forward: back to B. Reload: same page, navigated:true.
+      const fwd = await act('forward');
+      assert.equal(fwd.status, 200, `forward -> ${fwd.status}: ${fwd.raw}`);
+      assert.equal(fwd.body.navigated, true, 'forward must navigate when history exists');
+      assert.ok(typeof fwd.body.url === 'string' && fwd.body.url.includes('/b'), `forward must land on page B, got: ${fwd.body.url}`);
+      const rel = await act('reload');
+      assert.equal(rel.status, 200, `reload -> ${rel.status}: ${rel.raw}`);
+      assert.equal(rel.body.navigated, true, 'reload must report navigated:true');
+      assert.ok(typeof rel.body.url === 'string' && rel.body.url.includes('/b'), `reload must stay on page B, got: ${rel.body.url}`);
+      report('68. Live navigation: goto/back/forward/reload + history state', true);
+    } finally {
+      await new Promise((resolve) => pages.close(resolve));
+    }
+  } catch (err) {
+    report('68. Live navigation: goto/back/forward/reload + history state', false, err.message);
+  }
+
+  try {
+    const pages = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<!doctype html><title>Pause Page</title><h1>Pause</h1>');
+    });
+    await new Promise((resolve) => pages.listen(0, '127.0.0.1', resolve));
+    const localPort = pages.address().port;
+    const pageUrl = `http://127.0.0.1:${localPort}/`;
+    try {
+      const started = await request({ method: 'POST', path: '/api/live/start', headers: auth, body: { url: pageUrl } });
+      assert.equal(started.status, 200, `POST /api/live/start -> ${started.status}: ${started.raw}`);
+      const sessionId = started.body && started.body.sessionId;
+      assert.ok(typeof sessionId === 'string' && sessionId.length > 0, `expected {sessionId}, got: ${started.raw}`);
+      // Pause the session (user Take over): agent actions must 409,
+      // but the read-only history route must still answer — the panel
+      // reads it while the user drives.
+      const paused = await request({ method: 'POST', path: `/api/live/${sessionId}/pause`, headers: auth, body: { paused: true } });
+      assert.equal(paused.status, 200, `pause -> ${paused.status}: ${paused.raw}`);
+      const backPaused = await request({ method: 'POST', path: `/api/live/${sessionId}/action`, headers: auth, body: { action: 'back' } });
+      assert.equal(backPaused.status, 409, `back while paused must 409, got ${backPaused.status}: ${backPaused.raw}`);
+      const hPaused = await request({ method: 'GET', path: `/api/live/${sessionId}/history`, headers: auth });
+      assert.equal(hPaused.status, 200, `history while paused -> ${hPaused.status}: ${hPaused.raw}`);
+      assert.equal(hPaused.body.canGoBack, false, 'single-page session must not go back even while paused');
+      const resumed = await request({ method: 'POST', path: `/api/live/${sessionId}/pause`, headers: auth, body: { paused: false } });
+      assert.equal(resumed.status, 200, `resume -> ${resumed.status}: ${resumed.raw}`);
+      // Close: the session is gone — history must 404 (session-gone
+      // signal the site maps to its Restore affordance).
+      const closed = await request({ method: 'POST', path: `/api/live/${sessionId}/close`, headers: auth, body: {} });
+      assert.equal(closed.status, 200, `close -> ${closed.status}: ${closed.raw}`);
+      const hGone = await request({ method: 'GET', path: `/api/live/${sessionId}/history`, headers: auth });
+      assert.equal(hGone.status, 404, `history after close must 404, got ${hGone.status}: ${hGone.raw}`);
+      assert.ok(typeof hGone.body.error === 'string' && /live session not found/.test(hGone.body.error),
+        `history 404 must name the missing session, got: ${hGone.raw}`);
+      report('69. Live history: 409-gated actions, history readable while paused, 404 after close', true);
+    } finally {
+      await new Promise((resolve) => pages.close(resolve));
+    }
+  } catch (err) {
+    report('69. Live history: 409-gated actions, history readable while paused, 404 after close', false, err.message);
+  }
 }
 
 try {

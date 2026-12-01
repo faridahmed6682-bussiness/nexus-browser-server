@@ -727,7 +727,7 @@ app.get('/', (req, res) => {
   res.json({
     ok: true,
     service: 'nexus-browser-worker',
-    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/agent/mini', 'GET /api/opencode/status', 'POST /api/opencode/run', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/frame', 'GET /api/live/:id/snapshot', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
+    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/agent/mini', 'GET /api/opencode/status', 'POST /api/opencode/run', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/history', 'GET /api/live/:id/frame', 'GET /api/live/:id/snapshot', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
   });
 });
 
@@ -1232,12 +1232,14 @@ app.post('/api/fill', requireAuth, async (req, res) => {
 //   POST /api/live/start {url?, cookies?} -> {ok, sessionId, width, height}
 //   GET  /api/live            -> {ok, sessions: [status...]}
 //   GET  /api/live/:id        -> session status
+//   GET  /api/live/:id/history -> {ok, sessionId, url, canGoBack, canGoForward}
 //   GET  /api/live/:id/frame  -> one-shot JPEG (binary, fallback)
 //   GET  /api/live/:id/snapshot -> {ok, sessionId, url, title, ariaSnapshot}
 //   POST /api/live/:id/input  {type:'mouse'|'key', x, y, button,
 //                              clickCount, key, kind, deltaX, deltaY}
 //   POST /api/live/:id/action {action:'goto'|'click'|'type'|'press'|
-//                              'screenshot'|'evaluate', ...}
+//                              'screenshot'|'evaluate'|'back'|'forward'|
+//                              'reload', ...}
 //   POST /api/live/:id/pause  {paused: true|false}
 //   POST /api/live/:id/close  -> closes the session
 //   POST /api/live/google-cookies {cookies:[...]} or {cookiesText:"..."} -> import Google sign-in cookies (docs/GOOGLE_SIGNIN.md)
@@ -1330,6 +1332,21 @@ app.get('/api/live/:id', requireAuth, (req, res) => {
   const session = getLiveSession(req, res);
   if (!session) return;
   res.json(session.status());
+});
+
+// Navigation-history state (read-only): where the tab sits in its
+// history — canGoBack/canGoForward for the Browser tab's back/forward
+// buttons, plus the current URL so the URL bar stays in step with link
+// clicks. Not gated by the pause flag: the panel reads it while the
+// user drives.
+app.get('/api/live/:id/history', requireAuth, async (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  try {
+    res.json(await session.history());
+  } catch (err) {
+    res.status(500).json({ ok: false, error: String((err && err.message) || err) });
+  }
 });
 
 app.get('/api/live/:id/frame', requireAuth, async (req, res) => {
