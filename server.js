@@ -728,7 +728,7 @@ app.get('/', (req, res) => {
   res.json({
     ok: true,
     service: 'nexus-browser-worker',
-    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/agent/mini', 'GET /api/opencode/status', 'POST /api/opencode/run', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/history', 'GET /api/live/:id/frame', 'GET /api/live/:id/snapshot', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/upload', 'GET /api/live/:id/downloads', 'GET /api/live/:id/downloads/:downloadId', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/site-cookies', 'GET /api/live/site-cookies', 'DELETE /api/live/site-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
+    endpoints: ['GET /health', 'POST /api/browse', 'POST /api/read', 'POST /api/moli/fetch', 'POST /api/search', 'POST /api/job', 'GET /api/job/:id', 'GET /api/jobs', 'POST /api/job/:id/resume', 'POST /api/job/:id/cancel', 'POST /api/agent/build', 'POST /api/agent/mini', 'GET /api/opencode/status', 'POST /api/opencode/run', 'POST /api/screenshot', 'POST /api/fill', 'POST /api/live/start', 'GET /api/live', 'GET /api/live/:id', 'GET /api/live/:id/history', 'GET /api/live/:id/frame', 'GET /api/live/:id/snapshot', 'POST /api/live/:id/input', 'POST /api/live/:id/action', 'POST /api/live/:id/upload', 'GET /api/live/:id/downloads', 'GET /api/live/:id/downloads/:downloadId', 'POST /api/live/:id/pause', 'POST /api/live/:id/close', 'POST /api/live/google-cookies', 'GET /api/live/google-cookies', 'DELETE /api/live/google-cookies', 'POST /api/live/site-cookies', 'GET /api/live/site-cookies', 'DELETE /api/live/site-cookies', 'POST /api/live/:id/cookies', 'GET /api/live/:id/cookies', 'GET /api/live/:id/popups', 'GET /api/live/:id/permissions', 'POST /api/live/:id/permissions', 'WS /api/live/:id/stream', 'POST /github/webhook', 'POST /api/github/installation-token', 'GET /api/github/installations', 'POST /api/notify'],
   });
 });
 
@@ -1255,6 +1255,12 @@ app.post('/api/fill', requireAuth, async (req, res) => {
 //   DELETE /api/live/site-cookies -> clears the server store
 //   POST /api/live/:id/cookies {cookies:[...]} -> inject into a live session
 //   GET  /api/live/:id/cookies -> harvest the session's cookies
+//   GET  /api/live/:id/popups -> popups this tab adopted ({sessionId, url, title} each)
+//   GET  /api/live/:id/permissions -> pending permission requests ({id, type, origin} each)
+//   POST /api/live/:id/permissions {requestId, allow} -> answer one request
+//        (allow grants the context permission for the request's origin,
+//        then lets the stashed call through; deny rejects it — the page
+//        never hangs either way; unknown ids 404)
 //   WS   /api/live/:id/stream?key=<BROWSER_WORKER_KEY>
 //        -> {"type":"hello",...} then {"type":"frame","data":"<base64 jpeg>"}
 //        (browsers cannot set a header on a WebSocket handshake, so the
@@ -1510,6 +1516,52 @@ app.get('/api/live/:id/cookies', requireAuth, async (req, res) => {
     res.json({ ok: true, sessionId: session.id, cookies });
   } catch (err) {
     res.status(500).json({ ok: false, error: String((err && err.message) || err) });
+  }
+});
+
+// Phase 5 — popups + permission prompts for live sessions.
+//   GET  /api/live/:id/popups -> the popups this tab adopted (each a
+//        live session of its own, same context — no pool context spent).
+//        Read-only, like history: answers even while paused.
+//   GET  /api/live/:id/permissions -> permission requests still waiting
+//        on the page ({id, type, origin} each). Read-only, like history.
+//   POST /api/live/:id/permissions {requestId, allow} -> the user's
+//        answer (never the agent's): allow grants the context permission
+//        for the request's origin and lets the stashed call through;
+//        deny rejects it with the matching denial error. The page never
+//        hangs either way. NOT pause-gated — deciding is the user's own
+//        action, like /input and /upload.
+app.get('/api/live/:id/popups', requireAuth, (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  res.json(session.popups());
+});
+
+app.get('/api/live/:id/permissions', requireAuth, async (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  try {
+    res.json(await session.permissions());
+  } catch (err) {
+    res.status(500).json({ ok: false, error: String((err && err.message) || err) });
+  }
+});
+
+app.post('/api/live/:id/permissions', requireAuth, async (req, res) => {
+  const session = getLiveSession(req, res);
+  if (!session) return;
+  const requestId = (req.body || {}).requestId;
+  const allow = (req.body || {}).allow;
+  if (typeof requestId !== 'string' || !requestId) {
+    return res.status(400).json({ ok: false, error: 'requestId is required' });
+  }
+  if (typeof allow !== 'boolean') {
+    return res.status(400).json({ ok: false, error: 'allow (boolean) is required' });
+  }
+  try {
+    res.json(await session.decidePermission(requestId, allow));
+  } catch (err) {
+    res.status(err.status || 500).json({ ok: false, error: String((err && err.message) || err) });
   }
 });
 

@@ -54,6 +54,9 @@ import { fetchRead, parseJinaEnvelope } from '../lib/jina.js';
 // 17-18 (the mini job ends 'not-configured' fast and no bash runs).
 // Cases 70-72 are the browser-parity Phase 3 live input cases
 // (hover / upload / downloads) — local pages only, no external network.
+// Cases 73-75 are the browser-parity Phase 5 cases (popups adopted as
+// live sessions; permission prompts held for an Allow/Deny answer) —
+// local pages only, no external network.
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const API_KEY = process.env.TEST_API_KEY || '';
@@ -2142,6 +2145,218 @@ async function main() {
       }
     }
     await new Promise((resolve) => pages.close(resolve));
+  }
+
+  // (73-75) Phase 5 long tasks: popups + permission prompts.
+  // Local pages only — no external network.
+  // 73. Popup: a target=_blank link is adopted as its own live session
+  // (same context — no pool context spent); the click's action result
+  // reports it, GET /popups lists it, the popup session answers
+  // evaluate/history itself, and closing the opener closes the popup.
+  {
+    const pages = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      if (req.url === '/popup') {
+        res.end('<!doctype html><title>Popup Page</title><h1>Popup</h1>');
+        return;
+      }
+      res.end('<!doctype html><title>Opener Page</title><h1>Opener</h1><a href="/popup" target="_blank" id="open">open popup</a>');
+    });
+    await new Promise((resolve) => pages.listen(0, '127.0.0.1', resolve));
+    const localPort = pages.address().port;
+    const pageUrl = `http://127.0.0.1:${localPort}/`;
+    try {
+      const started = await request({ method: 'POST', path: '/api/live/start', headers: auth, body: { url: pageUrl } });
+      assert.equal(started.status, 200, `POST /api/live/start -> ${started.status}: ${started.raw}`);
+      const sessionId = started.body && started.body.sessionId;
+      assert.ok(typeof sessionId === 'string' && sessionId.length > 0, `expected {sessionId}, got: ${started.raw}`);
+      const act = (action, extra = {}) => request({ method: 'POST', path: `/api/live/${sessionId}/action`, headers: auth, body: { action, ...extra } });
+      // Fresh tab: no popups yet.
+      const none = await request({ method: 'GET', path: `/api/live/${sessionId}/popups`, headers: auth });
+      assert.equal(none.status, 200, `GET popups (fresh) -> ${none.status}: ${none.raw}`);
+      assert.deepEqual(none.body.popups, [], 'fresh tab must have no popups');
+      // Click the target=_blank link: the action result reports the popup.
+      const clicked = await act('click', { selector: '#open' });
+      assert.equal(clicked.status, 200, `click popup link -> ${clicked.status}: ${clicked.raw}`);
+      assert.ok(Array.isArray(clicked.body.popupsOpened) && clicked.body.popupsOpened.length === 1,
+        `click must report one opened popup, got: ${clicked.raw}`);
+      const popupId = clicked.body.popupsOpened[0].sessionId;
+      assert.ok(typeof popupId === 'string' && popupId.length > 0, 'popup must have a session id');
+      assert.ok(typeof clicked.body.popupsOpened[0].url === 'string' && clicked.body.popupsOpened[0].url.includes('/popup'),
+        `popup url must be the popup page, got: ${JSON.stringify(clicked.body.popupsOpened[0])}`);
+      // GET /popups lists it; the popup session is a real session.
+      let listed = null;
+      const popDeadline = Date.now() + 10000;
+      while (Date.now() < popDeadline) {
+        const l = await request({ method: 'GET', path: `/api/live/${sessionId}/popups`, headers: auth });
+        assert.equal(l.status, 200, `GET popups -> ${l.status}: ${l.raw}`);
+        if (Array.isArray(l.body.popups) && l.body.popups.length > 0) { listed = l.body.popups; break; }
+        await sleep(500);
+      }
+      assert.ok(listed && listed.length === 1 && listed[0].sessionId === popupId,
+        `one popup must be listed with the reported id, got: ${JSON.stringify(listed)}`);
+      const popEval = await request({ method: 'POST', path: `/api/live/${popupId}/action`, headers: auth, body: { action: 'evaluate', expression: 'document.title' } });
+      assert.equal(popEval.status, 200, `popup evaluate -> ${popEval.status}: ${popEval.raw}`);
+      assert.equal(popEval.body.result, 'Popup Page', `popup page must be the popup, got: ${popEval.raw}`);
+      // Closing the opener closes the popup too (shared context).
+      const closed = await request({ method: 'POST', path: `/api/live/${sessionId}/close`, headers: auth, body: {} });
+      assert.equal(closed.status, 200, `close opener -> ${closed.status}: ${closed.raw}`);
+      const popGone = await request({ method: 'GET', path: `/api/live/${popupId}/history`, headers: auth });
+      assert.equal(popGone.status, 404, `popup history after opener close must 404, got ${popGone.status}: ${popGone.raw}`);
+      report('73. Live popups: target=_blank adopted as its own session, listed + drivable, dies with its opener', true);
+    } catch (err) {
+      report('73. Live popups: target=_blank adopted as its own session, listed + drivable, dies with its opener', false, err.message);
+    } finally {
+      await new Promise((resolve) => pages.close(resolve));
+    }
+  }
+
+  // 74. Permission prompts: the in-page hook holds the page's
+  // geolocation / notification calls until the user answers. Deny
+  // rejects with the matching denial error; allow grants the context
+  // permission and lets the real call through (Notification resolves
+  // 'granted'). Unknown request ids 404; bad bodies 400.
+  {
+    const pages = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<!doctype html><title>Perm Page</title><h1>Perm</h1>
+        <button id="geo">ask location</button>
+        <button id="note">ask notifications</button>
+        <div id="geo-state">none</div><div id="note-state">none</div>
+        <script>
+          document.getElementById('geo').addEventListener('click', () => {
+            navigator.geolocation.getCurrentPosition(
+              () => { document.getElementById('geo-state').textContent = 'ok'; },
+              (e) => { document.getElementById('geo-state').textContent = 'denied:' + e.code; },
+              { timeout: 5000 });
+          });
+          document.getElementById('note').addEventListener('click', () => {
+            Notification.requestPermission().then((r) => { document.getElementById('note-state').textContent = r; });
+          });
+        </script>`);
+    });
+    await new Promise((resolve) => pages.listen(0, '127.0.0.1', resolve));
+    const localPort = pages.address().port;
+    const pageUrl = `http://127.0.0.1:${localPort}/`;
+    try {
+      const started = await request({ method: 'POST', path: '/api/live/start', headers: auth, body: { url: pageUrl } });
+      assert.equal(started.status, 200, `POST /api/live/start -> ${started.status}: ${started.raw}`);
+      const sessionId = started.body && started.body.sessionId;
+      assert.ok(typeof sessionId === 'string' && sessionId.length > 0, `expected {sessionId}, got: ${started.raw}`);
+      const act = (action, extra = {}) => request({ method: 'POST', path: `/api/live/${sessionId}/action`, headers: auth, body: { action, ...extra } });
+      const perms = () => request({ method: 'GET', path: `/api/live/${sessionId}/permissions`, headers: auth });
+      const decide = (requestId, allow) => request({ method: 'POST', path: `/api/live/${sessionId}/permissions`, headers: auth, body: { requestId, allow } });
+      const evalJs = async (expression) => {
+        const r = await act('evaluate', { expression });
+        assert.equal(r.status, 200, `evaluate -> ${r.status}: ${r.raw}`);
+        return r.body.result;
+      };
+      // Fresh tab: no pending permissions.
+      const none = await perms();
+      assert.equal(none.status, 200, `GET permissions (fresh) -> ${none.status}: ${none.raw}`);
+      assert.deepEqual(none.body.permissions, [], 'fresh tab must have no pending permissions');
+      // Ask for location: the request waits (page state stays 'none'
+      // — the hook holds the call, nothing auto-denies silently).
+      const geoClick = await act('click', { selector: '#geo' });
+      assert.equal(geoClick.status, 200, `click geo -> ${geoClick.status}: ${geoClick.raw}`);
+      let waiting = null;
+      const geoDeadline = Date.now() + 10000;
+      while (Date.now() < geoDeadline) {
+        const p = await perms();
+        assert.equal(p.status, 200, `GET permissions -> ${p.status}: ${p.raw}`);
+        if (Array.isArray(p.body.permissions) && p.body.permissions.length > 0) { waiting = p.body.permissions; break; }
+        await sleep(500);
+      }
+      assert.ok(waiting && waiting.length === 1 && waiting[0].type === 'geolocation',
+        `one geolocation request must wait, got: ${JSON.stringify(waiting)}`);
+      assert.equal(await evalJs(`document.getElementById('geo-state').textContent`), 'none',
+        'the page must still be waiting (no silent auto-deny)');
+      // The click's own action result also surfaces the wait.
+      assert.ok(Array.isArray(geoClick.body.pendingPermissions) && geoClick.body.pendingPermissions.length === 1
+        && geoClick.body.pendingPermissions[0].type === 'geolocation',
+        `click result must carry the waiting geolocation request, got: ${geoClick.raw}`);
+      // Deny: the page's error callback fires with code 1.
+      const denied = await decide(waiting[0].id, false);
+      assert.equal(denied.status, 200, `decide deny -> ${denied.status}: ${denied.raw}`);
+      assert.equal(denied.body.allowed, false, 'deny must echo allowed:false');
+      assert.equal(await evalJs(`document.getElementById('geo-state').textContent`), 'denied:1',
+        'deny must fire the page error callback with code 1');
+      const drained = await perms();
+      assert.deepEqual(drained.body.permissions, [], 'answered requests must leave the pending list');
+      // Notifications, allow path: the real call runs and resolves 'granted'.
+      const noteClick = await act('click', { selector: '#note' });
+      assert.equal(noteClick.status, 200, `click note -> ${noteClick.status}: ${noteClick.raw}`);
+      let noteWaiting = null;
+      const noteDeadline = Date.now() + 10000;
+      while (Date.now() < noteDeadline) {
+        const p = await perms();
+        if (Array.isArray(p.body.permissions) && p.body.permissions.length > 0) { noteWaiting = p.body.permissions; break; }
+        await sleep(500);
+      }
+      assert.ok(noteWaiting && noteWaiting.length === 1 && noteWaiting[0].type === 'notifications',
+        `one notifications request must wait, got: ${JSON.stringify(noteWaiting)}`);
+      const allowed = await decide(noteWaiting[0].id, true);
+      assert.equal(allowed.status, 200, `decide allow -> ${allowed.status}: ${allowed.raw}`);
+      assert.equal(allowed.body.allowed, true, 'allow must echo allowed:true');
+      assert.equal(await evalJs(`document.getElementById('note-state').textContent`), 'granted',
+        'allow must let the real requestPermission through (granted)');
+      // Unknown id 404s; bad bodies 400.
+      const unknown = await decide('perm-no-such', true);
+      assert.equal(unknown.status, 404, `unknown request id must 404, got ${unknown.status}: ${unknown.raw}`);
+      const badAllow = await request({ method: 'POST', path: `/api/live/${sessionId}/permissions`, headers: auth, body: { requestId: 'perm-1' } });
+      assert.equal(badAllow.status, 400, `missing allow must 400, got ${badAllow.status}: ${badAllow.raw}`);
+      const badId = await request({ method: 'POST', path: `/api/live/${sessionId}/permissions`, headers: auth, body: { allow: true } });
+      assert.equal(badId.status, 400, `missing requestId must 400, got ${badId.status}: ${badId.raw}`);
+      const closed = await request({ method: 'POST', path: `/api/live/${sessionId}/close`, headers: auth, body: {} });
+      assert.equal(closed.status, 200, `close -> ${closed.status}: ${closed.raw}`);
+      report('74. Live permissions: geolocation + notifications wait for an answer; deny rejects, allow grants; unknown ids 404', true);
+    } catch (err) {
+      report('74. Live permissions: geolocation + notifications wait for an answer; deny rejects, allow grants; unknown ids 404', false, err.message);
+    } finally {
+      await new Promise((resolve) => pages.close(resolve));
+    }
+  }
+
+  // 75. Popups + permissions stay readable while paused (read-only,
+  // like history) and 404 once the session is gone; agent actions
+  // still 409 while paused.
+  {
+    const pages = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<!doctype html><title>Pause Page 2</title><h1>Pause 2</h1>');
+    });
+    await new Promise((resolve) => pages.listen(0, '127.0.0.1', resolve));
+    const localPort = pages.address().port;
+    const pageUrl = `http://127.0.0.1:${localPort}/`;
+    try {
+      const started = await request({ method: 'POST', path: '/api/live/start', headers: auth, body: { url: pageUrl } });
+      assert.equal(started.status, 200, `POST /api/live/start -> ${started.status}: ${started.raw}`);
+      const sessionId = started.body && started.body.sessionId;
+      assert.ok(typeof sessionId === 'string' && sessionId.length > 0, `expected {sessionId}, got: ${started.raw}`);
+      const paused = await request({ method: 'POST', path: `/api/live/${sessionId}/pause`, headers: auth, body: { paused: true } });
+      assert.equal(paused.status, 200, `pause -> ${paused.status}: ${paused.raw}`);
+      const popPaused = await request({ method: 'GET', path: `/api/live/${sessionId}/popups`, headers: auth });
+      assert.equal(popPaused.status, 200, `GET popups while paused -> ${popPaused.status}: ${popPaused.raw}`);
+      assert.deepEqual(popPaused.body.popups, [], 'paused tab must list no popups');
+      const permPaused = await request({ method: 'GET', path: `/api/live/${sessionId}/permissions`, headers: auth });
+      assert.equal(permPaused.status, 200, `GET permissions while paused -> ${permPaused.status}: ${permPaused.raw}`);
+      assert.deepEqual(permPaused.body.permissions, [], 'paused tab must list no pending permissions');
+      const actPaused = await request({ method: 'POST', path: `/api/live/${sessionId}/action`, headers: auth, body: { action: 'reload' } });
+      assert.equal(actPaused.status, 409, `action while paused must 409, got ${actPaused.status}: ${actPaused.raw}`);
+      const resumed = await request({ method: 'POST', path: `/api/live/${sessionId}/pause`, headers: auth, body: { paused: false } });
+      assert.equal(resumed.status, 200, `resume -> ${resumed.status}: ${resumed.raw}`);
+      const closed = await request({ method: 'POST', path: `/api/live/${sessionId}/close`, headers: auth, body: {} });
+      assert.equal(closed.status, 200, `close -> ${closed.status}: ${closed.raw}`);
+      const popGone = await request({ method: 'GET', path: `/api/live/${sessionId}/popups`, headers: auth });
+      assert.equal(popGone.status, 404, `popups after close must 404, got ${popGone.status}: ${popGone.raw}`);
+      const permGone = await request({ method: 'GET', path: `/api/live/${sessionId}/permissions`, headers: auth });
+      assert.equal(permGone.status, 404, `permissions after close must 404, got ${permGone.status}: ${permGone.raw}`);
+      report('75. Live popups/permissions: readable while paused (actions still 409), 404 after close', true);
+    } catch (err) {
+      report('75. Live popups/permissions: readable while paused (actions still 409), 404 after close', false, err.message);
+    } finally {
+      await new Promise((resolve) => pages.close(resolve));
+    }
   }
 }
 
