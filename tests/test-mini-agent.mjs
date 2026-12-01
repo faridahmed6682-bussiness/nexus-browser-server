@@ -202,7 +202,7 @@ test('runMiniAgent: no agent keys -> not-configured (no model call)', async () =
     const updates = [];
     const result = await runMiniAgent(
       { params: { task: 'do a thing', maxMinutes: 1 } },
-      (text, progress) => updates.push(text),
+      (text, _progress) => updates.push(text),
     );
     assert.equal(result.status, 'not-configured');
     assert.equal(result.ok, false);

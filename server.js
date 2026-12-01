@@ -52,7 +52,7 @@ const { takeSmallScreenshot } = require('./lib/screenshot');
 const { captureDownload } = require('./lib/downloads');
 const { fillForm } = require('./lib/formfill');
 const { sendPush, maskToken } = require('./lib/push');
-const { runAiStudioBuild, isAgentLlmConfigured, agentLlmStatus } = require('./lib/aistudio-agent');
+const { runAiStudioBuild, agentLlmStatus } = require('./lib/aistudio-agent');
 const { runMiniAgent } = require('./lib/mini-agent');
 const { searchWeb, searchStatus } = require('./lib/search');
 const { fetchRead } = require('./lib/jina');
@@ -467,7 +467,7 @@ async function runSteps(page, steps) {
       case 'select': {
         try {
           await page.selectOption(step.selector, step.text, { timeout });
-        } catch (e) {
+        } catch (_) {
           await page.selectOption(step.selector, { label: step.text }, { timeout });
         }
         break;
@@ -841,7 +841,7 @@ app.post('/api/search', requireAuth, async (req, res) => {
   try {
     const result = await searchWeb(q.trim());
     res.json({ ok: true, ...result });
-  } catch (err) {
+  } catch (_) {
     res.status(502).json({ ok: false, error: 'খোঁজা যায়নি — Google ও DuckDuckGo দুটোই সাড়া দেয়নি · Search failed — both Google and DuckDuckGo are unreachable' });
   }
 });
@@ -1281,7 +1281,7 @@ app.post('/api/live/start', requireAuth, async (req, res) => {
 //        phone refreshes its encrypted stored copy from this).
 app.post('/api/live/google-cookies', requireAuth, async (req, res) => {
   const body = req.body || {};
-  let cookies = [];
+  let cookies;
   if (Array.isArray(body.cookies)) {
     cookies = body.cookies;
   } else if (typeof body.cookiesText === 'string') {
@@ -1477,7 +1477,7 @@ app.post('/api/github/installation-token', requireAuth, async (req, res) => {
   let jwt;
   try {
     jwt = buildGitHubAppJwt();
-  } catch (err) {
+  } catch (_) {
     return res.status(503).json({ ok: false, error: 'could not sign GitHub App JWT — check GITHUB_APP_PRIVATE_KEY' });
   }
   try {
@@ -1557,7 +1557,7 @@ function rejectUpgrade(socket, status, message) {
 
 server.on('upgrade', (req, socket, head) => {
   let sessionId;
-  let key = '';
+  let key;
   try {
     const u = new URL(req.url || '', 'http://localhost');
     const m = u.pathname.match(/^\/api\/live\/([^/]+)\/stream$/);
