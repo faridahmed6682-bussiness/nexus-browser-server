@@ -1242,6 +1242,9 @@ app.post('/api/fill', requireAuth, async (req, res) => {
 //                              'screenshot'|'evaluate'|'back'|'forward'|
 //                              'reload'|'hover'|'viewport'|'pdf'|
 //                              'adblock', ...}
+//        click/type also accept {ref:'e12'} from an aria snapshot
+//        (GET /api/live/:id/snapshot) — x/y and selector still work;
+//        a ref that no longer resolves fails with a re-snapshot error.
 //   POST /api/live/:id/upload {selector?, fileName, mimeType?, base64}
 //        -> sets the file on the page's file input (max 500 KB)
 //   GET  /api/live/:id/downloads -> files the tab downloaded

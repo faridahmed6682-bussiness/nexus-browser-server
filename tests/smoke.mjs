@@ -57,6 +57,9 @@ import { fetchRead, parseJinaEnvelope } from '../lib/jina.js';
 // Cases 73-75 are the browser-parity Phase 5 cases (popups adopted as
 // live sessions; permission prompts held for an Allow/Deny answer) —
 // local pages only, no external network.
+// Cases 76-77 are the ref click/type cases (snapshot ref clicks/fills
+// by aria-ref; stale/malformed refs fail plainly) — local pages only,
+// no external network.
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const API_KEY = process.env.TEST_API_KEY || '';
@@ -2357,6 +2360,123 @@ async function main() {
     } finally {
       await new Promise((resolve) => pages.close(resolve));
     }
+  }
+
+  // (76-77) Ref click/type: the site snapshots the page, then clicks
+  // and fills by the aria-snapshot ref (eN) instead of guessing x/y.
+  // Local page only — no external network.
+  {
+    const pages = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<!doctype html><title>Ref Page</title>
+        <button id="btn">Press me</button>
+        <div id="state">not pressed</div>
+        <input id="name" type="text" aria-label="Your name">
+        <script>
+          document.getElementById('btn').addEventListener('click', () => { document.getElementById('state').textContent = 'pressed'; });
+        </script>`);
+    });
+    await new Promise((resolve) => pages.listen(0, '127.0.0.1', resolve));
+    const localPort = pages.address().port;
+    const pageUrl = `http://127.0.0.1:${localPort}/`;
+    let sessionId = '';
+    try {
+      const started = await request({ method: 'POST', path: '/api/live/start', headers: auth, body: { url: pageUrl } });
+      assert.equal(started.status, 200, `POST /api/live/start -> ${started.status}: ${started.raw}`);
+      sessionId = started.body && started.body.sessionId;
+      assert.ok(typeof sessionId === 'string' && sessionId.length > 0, `expected {sessionId}, got: ${started.raw}`);
+    } catch (err) {
+      report('76. Live ref click: snapshot ref clicks the button; stale/malformed refs fail plainly, selector click still works', false, `session start failed: ${err.message}`);
+      report('77. Live ref type: snapshot ref fills the textbox; stale/malformed refs fail plainly', false, `session start failed: ${err.message}`);
+    }
+    if (sessionId) {
+      const act = (action, extra = {}) => request({ method: 'POST', path: `/api/live/${sessionId}/action`, headers: auth, body: { action, ...extra } });
+      const evalJs = async (expression) => {
+        const r = await act('evaluate', { expression });
+        assert.equal(r.status, 200, `evaluate -> ${r.status}: ${r.raw}`);
+        return r.body.result;
+      };
+      const snapshotRefs = async () => {
+        const r = await request({ method: 'GET', path: `/api/live/${sessionId}/snapshot`, headers: auth });
+        assert.equal(r.status, 200, `GET snapshot -> ${r.status}: ${r.raw}`);
+        assert.ok(typeof r.body.ariaSnapshot === 'string' && r.body.ariaSnapshot.length > 0, 'snapshot must carry an ariaSnapshot string');
+        return r.body.ariaSnapshot;
+      };
+      const refOf = (snap, pattern) => {
+        const m = snap.match(pattern);
+        assert.ok(m, `snapshot must contain a ref matching ${pattern}: ${snap}`);
+        return m[1];
+      };
+
+      // 76. Click by ref: the snapshot's button ref clicks it (the
+      // listener fires). A removed element's ref fails with the
+      // re-snapshot message; a malformed ref fails with the shape
+      // message; a selector click still works unchanged.
+      try {
+        const snap = await snapshotRefs();
+        const btnRef = refOf(snap, /button "Press me" \[ref=(e\d+)\]/);
+        const clicked = await act('click', { ref: btnRef });
+        assert.equal(clicked.status, 200, `click ref -> ${clicked.status}: ${clicked.raw}`);
+        assert.equal(clicked.body.ok, true);
+        assert.equal(await evalJs(`document.getElementById('state').textContent`), 'pressed',
+          'click by ref must fire the button listener');
+        // Legacy shape still works after a ref click.
+        const clickedSel = await act('click', { selector: '#btn' });
+        assert.equal(clickedSel.status, 200, `click selector -> ${clickedSel.status}: ${clickedSel.raw}`);
+        // Stale ref: remove the button, the same ref must fail with
+        // the re-snapshot message — never click something else.
+        await evalJs(`document.getElementById('btn').remove(); 'removed'`);
+        const stale = await act('click', { ref: btnRef });
+        assert.equal(stale.status, 500, `stale ref click must fail, got ${stale.status}: ${stale.raw}`);
+        assert.ok(typeof stale.body.error === 'string' && stale.body.error.includes('no longer resolves'),
+          `stale-ref error must say the ref no longer resolves, got: ${stale.raw}`);
+        assert.ok(stale.body.error.includes('re-snapshot'),
+          `stale-ref error must tell the site to re-snapshot, got: ${stale.raw}`);
+        // Malformed refs fail with the shape message, never a click.
+        for (const bad of ['xyz', 'e', 'e12x', 12, '']) {
+          const badClick = await act('click', { ref: bad });
+          assert.equal(badClick.status, 500, `click ref=${JSON.stringify(bad)} must fail, got ${badClick.status}: ${badClick.raw}`);
+          assert.ok(typeof badClick.body.error === 'string' && /ref must look like e/.test(badClick.body.error),
+            `bad-ref error must name the e12 shape, got: ${badClick.raw}`);
+        }
+        // Unknown but well-shaped ref: same re-snapshot failure.
+        const ghost = await act('click', { ref: 'e9999' });
+        assert.equal(ghost.status, 500, `click ref=e9999 must fail, got ${ghost.status}: ${ghost.raw}`);
+        assert.ok(typeof ghost.body.error === 'string' && ghost.body.error.includes('no longer resolves'),
+          `unknown-ref error must say the ref no longer resolves, got: ${ghost.raw}`);
+        report('76. Live ref click: snapshot ref clicks the button; stale/malformed refs fail plainly, selector click still works', true);
+      } catch (err) {
+        report('76. Live ref click: snapshot ref clicks the button; stale/malformed refs fail plainly, selector click still works', false, err.message);
+      }
+
+      // 77. Type by ref: the snapshot's textbox ref fills it. Stale
+      // and malformed refs fail the same way as click.
+      try {
+        const snap = await snapshotRefs();
+        const inputRef = refOf(snap, /textbox "Your name" \[ref=(e\d+)\]/);
+        const typed = await act('type', { ref: inputRef, text: 'ref typed' });
+        assert.equal(typed.status, 200, `type ref -> ${typed.status}: ${typed.raw}`);
+        assert.equal(typed.body.ok, true);
+        assert.equal(await evalJs(`document.getElementById('name').value`), 'ref typed',
+          'type by ref must fill the textbox');
+        const badType = await act('type', { ref: 'nope', text: 'x' });
+        assert.equal(badType.status, 500, `type bad ref must fail, got ${badType.status}: ${badType.raw}`);
+        assert.ok(typeof badType.body.error === 'string' && /ref must look like e/.test(badType.body.error),
+          `bad-ref type error must name the e12 shape, got: ${badType.raw}`);
+        await evalJs(`document.getElementById('name').remove(); 'removed'`);
+        const staleType = await act('type', { ref: inputRef, text: 'x' });
+        assert.equal(staleType.status, 500, `stale ref type must fail, got ${staleType.status}: ${staleType.raw}`);
+        assert.ok(typeof staleType.body.error === 'string' && staleType.body.error.includes('no longer resolves'),
+          `stale-ref type error must say the ref no longer resolves, got: ${staleType.raw}`);
+        report('77. Live ref type: snapshot ref fills the textbox; stale/malformed refs fail plainly', true);
+      } catch (err) {
+        report('77. Live ref type: snapshot ref fills the textbox; stale/malformed refs fail plainly', false, err.message);
+      }
+
+      const closed = await request({ method: 'POST', path: `/api/live/${sessionId}/close`, headers: auth, body: {} });
+      assert.equal(closed.status, 200, `close -> ${closed.status}: ${closed.raw}`);
+    }
+    await new Promise((resolve) => pages.close(resolve));
   }
 }
 
